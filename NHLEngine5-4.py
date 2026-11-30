@@ -28,7 +28,7 @@ import numpy as np
 from google.oauth2.service_account import Credentials
 from run_logger import RunLogger
 from publication_ledger import identify, publish_receipts
-from nhl_research import annotate_log, season_rows, season_summary, capture_pick_price
+from nhl_research import annotate_log, season_rows, season_summary, capture_pick_price, eligible_market_picks
 
 # ═══════════════════════════════════════════════
 # 🔑 API KEYS — Loaded from Colab userdata (or prompted)
@@ -2008,24 +2008,21 @@ ACTIVE PROP STREAKS:
 
 RULES:
 - CRITICAL: ONLY pick players from the data above. Do NOT include any player not in the list.
-- Return EXACTLY 10 ranked picks as a JSON array
-- Confidence tiers: SMASH (top 3-4 highest conviction only), STRONG (next 4-5), LEAN (rest)
-- STRONG should require multiple confirming signals: positive EV, strong hit rate, and supportive matchup/split context. If only one signal is strong, use LEAN instead.
+- Return up to 10 research selections as a JSON array; return fewer or [] when evidence is insufficient.
+- Use LEAN for every selection. AI confidence is not a calibrated probability.
 - Players flagged RETURNING have depressed lines due to injury/absence. Their season averages may not represent their current usage. Treat with extreme caution — do NOT SMASH these players.
 - STAR players are the top 20 by season UD fantasy points in tonight's valid prop pool.
-- Prefer at least 4 of your 10 picks to come from STAR players. Non-stars should fill the remaining slots only when they have exceptional edges or matchup context.
+- Do not impose a star-player quota.
 - Available prop types: PTS, G, SOG, PPP, HITS, SV
-- Do NOT pick A (assists) — observed ~36% NHL hit rate.
-- Do NOT pick BLK (blocks) — observed ~25% NHL hit rate.
+- A and BLK are outside the current supported selection policy.
 - Do NOT pick UD_FP or any fantasy-points metric — these are not pickable props
 - Skaters can only get skater props. Goalies can only get goalie props (SV).
 - DIVERSIFY prop types: max 3 picks of the same prop type per slate.
 - Max 3 goalie props per slate.
-- Include 1 goalie saves (SV) pick per slate when a high-total game suggests more shots and the listed goalie context supports volume.
-- Use DK lines when available; otherwise use L5 average. NEVER return null for line.
+- Do not impose a goalie quota.
+- Use only supplied quoted market lines. Skip missing lines; never substitute an average or projection.
 - When listed prop signals show strong hit rate and positive EV, give those props more weight.
-- SOG (53%) is the best high-volume prop. Prioritize it.
-- UNDER props are strong in NHL (observed ~62% hit rate, n=29). Actively evaluate UNDER opportunities on overlined skaters and goalies. Soft target: 2-4 UNDERs per 10-pick slate.
+- Evaluate both sides at their quoted prices without a side quota or historical winner preference.
 - A and BLK are blacklisted (see above). Do not pick these under any circumstances.
 
 For each pick:
@@ -2034,20 +2031,19 @@ For each pick:
 - team (abbreviation)
 - game (e.g. "TOR @ BOS")
 - prop_type (must be one of: PTS, G, SOG, PPP, HITS, SV)
-- line (the DK line number, or your projected number if no prop)
+- line (the exact supplied market line)
 - lean (OVER or UNDER)
-- confidence (SMASH, STRONG, or LEAN)
+- confidence (LEAN)
 - rationale (1 sentence why, under 15 words)
-- Active prop streaks (3+ games on a prop = strong lean to continue)
-- Hit rate: players hitting a prop 80%+ over L10 = high reliability
+- Streaks and historical clear rates are descriptive, not evidence of calibrated reliability.
 - EV% matters when available from the listed prop signals — positive edge vs the book deserves more weight
 - Factor in opponent defense: high GA/G = leaky defense (good for overs), low PK% = weak penalty kill (boost PPP picks)
-- Opposing goalie SV% matters heavily for skater props: lower SV% should materially boost skater overs, especially PTS and SOG.
+- Opposing goalie statistics are context only; do not invent probability boosts.
 - High game totals (O/U 6.5+) favor offensive props
 - Home/away splits matter — compare tonight's location to the player's split before making a pick
 
 Example format:
-[{{"rank":1,"player":"PLAYER_NAME","team":"TEAM","game":"AWAY @ HOME","prop_type":"SOG","line":4.5,"lean":"OVER","confidence":"SMASH","rationale":"Averaging 5.2 SOG/game vs weak goalie"}}]
+[{{"rank":1,"player":"PLAYER_NAME","team":"TEAM","game":"AWAY @ HOME","prop_type":"SOG","line":4.5,"lean":"OVER","confidence":"LEAN","rationale":"Quoted market with supporting historical context; prediction unvalidated."}}]
 
 IMPORTANT: Return ONLY the JSON array. No markdown, no preamble."""
 
@@ -2102,6 +2098,9 @@ IMPORTANT: Return ONLY the JSON array. No markdown, no preamble."""
             # Re-rank after filtering
             for i, pk in enumerate(ai_picks):
                 pk['rank'] = i + 1
+        ai_picks = eligible_market_picks(
+            ai_picks, all_props, deduped_skaters + deduped_goalies,
+            team_start_times, datetime.now(EASTERN))
         goalie_name_set = {normalize_player_name(g.get("player_name")) for g in deduped_goalies}
         prop_type_counts = {}
         goalie_pick_count = 0
@@ -2152,19 +2151,6 @@ IMPORTANT: Return ONLY the JSON array. No markdown, no preamble."""
                         pk['confidence'] = 'STRONG'
         if bf > 0 and not ai_picks:
             print("  WARNING: All Gemini picks were filtered out because none matched the normalized valid player pool")
-        for pk in ai_picks:
-            try:
-                line_num = float(pk.get('line'))
-                if not math.isnan(line_num) and not math.isinf(line_num):
-                    continue
-            except (TypeError, ValueError):
-                pass
-            prop_type = normalize_prop_metric(pk.get('prop_type'))
-            player_props = props_by_player.get(normalize_player_name(pk.get('player')), [])
-            matched_line = next((pr.get('DK_LINE') for pr in player_props if normalize_prop_metric(pr.get('METRIC')) == prop_type and pr.get('DK_LINE') not in (None, '', 'nan')), None)
-            if matched_line not in (None, ''):
-                pk['line'] = matched_line
-                print(f"  📎 Filled null line for {pk.get('player', '?')}: {matched_line}")
         print("  Gemini pool summary:")
         print(f"     total tonight players: {len(skater_tonight) + len(goalie_tonight)}")
         print(f"     after dedupe: {len(deduped_skaters)}")
@@ -2182,6 +2168,13 @@ IMPORTANT: Return ONLY the JSON array. No markdown, no preamble."""
             print(f"  🏆 #1: {top.get('player','?')} — {top.get('prop_type','?')} {top.get('lean','?')} {top.get('line','?')} ({top.get('confidence','?')})")
             smash_ct = sum(1 for pk in ai_picks if pk.get('confidence','').upper() == 'SMASH')
             print(f"  💪 {smash_ct} SMASH picks | {len(ai_picks) - smash_ct} standard")
+
+        # Enforce exact priced markets and future starts regardless of AI output.
+        ai_picks = eligible_market_picks(
+            ai_picks, all_props,
+            [{**r, 'player_type': 'skater'} for r in deduped_skaters]
+            + [{**r, 'player_type': 'goalie'} for r in deduped_goalies],
+            team_start_times, datetime.now(EASTERN))
 
         # Format for Daily_Picks sheet
         for pk in ai_picks:
@@ -2209,6 +2202,7 @@ IMPORTANT: Return ONLY the JSON array. No markdown, no preamble."""
                 "RUN_NUMBER": today_run_number,
                 "RUN_TIME": datetime.now(EASTERN).strftime("%Y-%m-%d %I:%M %p %Z"),
                 "rank": pk.get("rank", ""),
+                "SELECTION_POLICY": pk.get("SELECTION_POLICY", ""),
                 "player": pk.get("player", ""),
                 "team": pk.get("team", ""),
                 "game": pk.get("game", ""),

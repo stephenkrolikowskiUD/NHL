@@ -225,3 +225,18 @@ matchup) and `/tmp/nhl-research-empty-preview.html` (unclassified history), with
 the stylesheet inline. These are labeled synthetic fixtures, not real statistics
 or prices. Controls are static in the exports; their behavior is tested in the
 VM harness. Desktop/mobile browser visual verification remains a separate step.
+
+### Selection safety (November 30)
+
+New selections require an exact player/market/line match with valid captured
+odds, a current roster identity and a verified future game start. The same gate
+runs before diversity caps and immediately before publication. Missing lines
+are never replaced by averages or another market's line. All new AI selections
+are labeled LEAN and carry `nhl-exact-market-pregame-v1`.
+There is no required pick count, star quota, goalie quota or under quota.
+Historical market win-rate claims no longer steer the prompt.
+
+This is an eligibility fix, not a validated forecasting model. AI still proposes
+and orders eligible research picks; the separate historical-return shortlist is
+unchanged. H2H and role prediction weights are unchanged. No legacy picks or
+grades are rewritten. Offline regression: `python3 -m unittest discover -s tests -p 'test_market_eligibility.py'`.

@@ -113,3 +113,40 @@ def settled_units(result, odds, book):
     if result == 'PUSH':
         return 0.0
     return None
+
+
+def eligible_market_picks(picks, props, roster, starts, now):
+    """Fail closed on invented markets, unknown players and unverified starts."""
+    from datetime import datetime
+    players = {normalized_name(r.get('player_name')): r for r in roster}
+    result, seen = [], set()
+    for pick in picks:
+        player = players.get(normalized_name(pick.get('player')))
+        if not player:
+            continue
+        team = player.get('team_abbr', '')
+        try:
+            start = datetime.fromisoformat(str(starts.get(team, '')).replace('Z', '+00:00'))
+            if start.tzinfo is None or start <= now:
+                continue
+        except (ValueError, TypeError):
+            continue
+        side = str(pick.get('lean', '')).upper().replace('FADE', 'UNDER')
+        metric = str(pick.get('prop_type', '')).strip().upper()
+        is_goalie = player.get('player_type') == 'goalie'
+        if metric not in ({'SV'} if is_goalie else {'PTS', 'G', 'SOG', 'PPP', 'HITS'}):
+            continue
+        candidate = {**pick, 'player': player['player_name'], 'team': team,
+                     'game': f"{team} vs {player.get('opp_abbr_tonight', '')}",
+                     'prop_type': metric, 'lean': side}
+        price = capture_pick_price(candidate, props, now.isoformat())
+        if price.get('PRICE_STATUS') != 'CAPTURED':
+            continue
+        key = (normalized_name(candidate['player']), metric, number(pick.get('line')), side)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append({**candidate, **price, 'confidence': 'LEAN',
+                       'SELECTION_POLICY': 'nhl-exact-market-pregame-v1',
+                       'rank': len(result) + 1})
+    return result
