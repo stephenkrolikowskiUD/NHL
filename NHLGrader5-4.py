@@ -15,6 +15,7 @@ from google.oauth2.service_account import Credentials
 from run_logger import RunLogger
 from publication_ledger import annotate
 from nhl_research import settled_units
+from grading_evidence import identities, resolve_game, player_stats
 
 def get_gspread_client():
     scopes = [
@@ -619,261 +620,46 @@ else:
     else:
         print(f"🎯 {len(ungraded)} gradeable picks from: {', '.join(dates_to_grade)}")
 
-# --- 4. BUILD BOX SCORE LOOKUP ---
-print("\nFetching box score data...")
-box_lookup = {}  # (player_name, game_date) → stats dict
-sheets_loaded = False
+# --- 4. GAME-SPECIFIC INDEPENDENT EVIDENCE ---
+# Partial date coverage cannot establish participation. Identify each exact
+# completed game by the recorded team and UTC start, then the player by a
+# unique native ID from the published identity sources.
+identity_rows = []
+for tab in ('Skater_Game_Logs', 'Goalie_Game_Logs', 'Tonights_Skaters', 'Tonights_Goalies'):
+    try:
+        identity_rows.extend(sh.worksheet(tab).get_all_records())
+    except Exception as exc:
+        print(f"   ⚠️ Identity source {tab} unavailable: {exc}")
+identity_ids = identities(identity_rows)
+score_cache = {}
+box_cache = {}
 
-# 4a. Load from Skater_Game_Logs sheet
-try:
-    print("   📊 Loading from Skater_Game_Logs sheet...")
-    ws_logs = sh.worksheet('Skater_Game_Logs')
-    log_rows = ws_logs.get_all_records()
-    df_skt_logs = pd.DataFrame(log_rows)
-    if len(df_skt_logs) > 0:
-        for _, row in df_skt_logs.iterrows():
-            name = str(row.get('player_name', ''))
-            date = str(row.get('game_date', ''))
-            if not name or not date:
-                continue
-            box_lookup[(name, date)] = {
-                'G': safe_float(row.get('G'), 0),
-                'A': safe_float(row.get('A'), 0),
-                'PTS': safe_float(row.get('PTS'), 0),
-                'SOG': safe_float(row.get('SOG'), 0),
-                'BLK': safe_float(row.get('BLK'), 0),
-                'HITS': safe_float(row.get('HITS'), 0),
-                'PPP': safe_float(row.get('PPP'), 0),
-                'PIM': safe_float(row.get('PIM'), 0),
-                'DK_FP': safe_float(row.get('DK_FP'), 0),
-                'UD_FP': safe_float(row.get('UD_FP'), 0),
-            }
-        print(f"   ✅ Loaded {len(box_lookup)} skater game entries")
-        sheets_loaded = True
-except Exception as e:
-    print(f"   ⚠️ Could not load Skater_Game_Logs: {e}")
-
-# 4b. Load goalie logs
-try:
-    print("   📊 Loading from Goalie_Game_Logs sheet...")
-    ws_glogs = sh.worksheet('Goalie_Game_Logs')
-    glog_rows = ws_glogs.get_all_records()
-    df_gol_logs = pd.DataFrame(glog_rows)
-    if len(df_gol_logs) > 0:
-        goalie_count = 0
-        for _, row in df_gol_logs.iterrows():
-            name = str(row.get('player_name', ''))
-            date = str(row.get('game_date', ''))
-            if not name or not date:
-                continue
-            key = (name, date)
-            if key not in box_lookup:
-                box_lookup[key] = {}
-            box_lookup[key].update({
-                'SV': safe_float(row.get('SV'), 0),
-                'GA': safe_float(row.get('GA'), 0),
-                'SA': safe_float(row.get('SA'), 0),
-                'SV_PCT': safe_float(row.get('SV_PCT'), 0),
-                'W': safe_float(row.get('W'), 0),
-                'SO': safe_float(row.get('SO'), 0),
-                'DK_FP': safe_float(row.get('DK_FP'), 0),
-                'UD_FP': safe_float(row.get('UD_FP'), 0),
-            })
-            goalie_count += 1
-        print(f"   ✅ Loaded {goalie_count} goalie game entries")
-except Exception as e:
-    print(f"   ⚠️ Could not load Goalie_Game_Logs: {e}")
-
-print(f"\n📦 Total box score entries available: {len(box_lookup)}")
-
-# Check which dates we have data for
-box_dates = sorted(set(d for _, d in box_lookup.keys()))
-box_date_set = set(box_dates)
-grade_dates_available = [d for d in dates_to_grade if d in box_dates]
-grade_dates_missing = [d for d in dates_to_grade if d not in box_dates]
-
-if grade_dates_available:
-    print(f"   ✅ Data available for: {', '.join(grade_dates_available)}")
-if grade_dates_missing:
-    print(f"   ⚠️ No sheet data for: {', '.join(grade_dates_missing)}")
-
-# --- 4c. FETCH MISSING DATA VIA PLAYER GAME LOGS ---
-# For each ungraded player missing data, fetch their game log from NHL API
-# This uses the same endpoint the engine uses — guaranteed to work
-if grade_dates_missing:
-    print("\n   🔄 Fetching missing player data from NHL API...")
-    
-    # Get unique players we need to grade on missing dates
-    missing_picks = ungraded[ungraded['DATE'].isin(grade_dates_missing)]
-    player_needed_props = {
-        player: {
-            str(prop).strip().upper()
-            for prop in grp['prop_type'].tolist()
-            if str(prop).strip()
-        }
-        for player, grp in missing_picks.groupby('player')
-    }
-    players_needed = missing_picks['player'].unique()
-    print(f"   Need data for {len(players_needed)} players")
-    
-    # Step 1: Find which teams played on the missing dates
-    teams_on_dates = {}
-    for grade_date in grade_dates_missing:
+def official_stats(pick):
+    date = str(pick.get('GAME_DATE') or pick.get('DATE') or '').strip()
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date):
+        return None
+    if date not in score_cache:
         try:
-            sched = requests.get(f"{NHL_API}/schedule/{grade_date}", timeout=15).json()
-            teams = set()
-            for day in sched.get("gameWeek", []):
-                if day.get("date") == grade_date:
-                    for g in day.get("games", []):
-                        teams.add(g.get("awayTeam", {}).get("abbrev", ""))
-                        teams.add(g.get("homeTeam", {}).get("abbrev", ""))
-            teams.discard("")
-            teams_on_dates[grade_date] = teams
-            print(f"   📅 {grade_date}: {len(teams)} teams played ({', '.join(sorted(teams))})")
-        except Exception as e:
-            print(f"   ⚠️ Could not fetch schedule for {grade_date}: {e}")
-            teams_on_dates[grade_date] = set()
-    
-    # Step 2: Get rosters for those teams to find player IDs/full names
-    all_teams = set()
-    for teams in teams_on_dates.values():
-        all_teams.update(teams)
-    
-    player_id_map = {}  # player_name → player_id
-    player_id_to_name = {}  # player_id → player_name
-    print(f"   👥 Fetching rosters for {len(all_teams)} teams...")
-    for team in sorted(all_teams):
+            response = requests.get(f"{NHL_API}/score/{date}", timeout=15)
+            response.raise_for_status()
+            data = response.json()
+            score_cache[date] = data.get('games', []) if isinstance(data, dict) else []
+        except Exception as exc:
+            print(f"   ⚠️ Schedule unavailable for {date}: {exc}")
+            score_cache[date] = []
+    game = resolve_game(pick, score_cache[date])
+    if game is None:
+        return None
+    gid = str(game['id'])
+    if gid not in box_cache:
         try:
-            roster = requests.get(f"{NHL_API}/roster/{team}/current", timeout=15).json()
-            for group in ["forwards", "defensemen", "goalies"]:
-                for p in roster.get(group, []):
-                    fname = f"{p.get('firstName',{}).get('default','')} {p.get('lastName',{}).get('default','')}".strip()
-                    pid = p.get("id")
-                    if fname and pid:
-                        player_id_map[fname] = pid
-                        player_id_to_name[str(pid)] = fname
-            time.sleep(0.2)
-        except Exception as e:
-            print(f"   ⚠️ Roster fetch failed for {team}: {e}")
-    print(f"   ✅ Found {len(player_id_map)} player IDs")
-
-    # Step 3: Load scheduled game boxscores for those dates first (most reliable for grading)
-    fallback_game_ids = {}
-    for grade_date in grade_dates_missing:
-        fallback_game_ids[grade_date] = []
-        try:
-            sched = requests.get(f"{NHL_API}/schedule/{grade_date}", timeout=15).json()
-            for day in sched.get("gameWeek", []):
-                if day.get("date") != grade_date:
-                    continue
-                fallback_game_ids[grade_date] = [str(g.get("id")) for g in day.get("games", []) if g.get("id")]
-                break
-        except Exception as e:
-            print(f"   ⚠️ Could not load game IDs for {grade_date}: {e}")
-        if fallback_game_ids[grade_date]:
-            print(f"   🎮 {grade_date}: {len(fallback_game_ids[grade_date])} game IDs found")
-
-    fetched = 0
-    for grade_date in grade_dates_missing:
-        for game_id in fallback_game_ids.get(grade_date, []):
-            try:
-                boxscore = requests.get(f"{NHL_API}/gamecenter/{game_id}/boxscore", timeout=15).json()
-                added = load_boxscore_into_lookup(box_lookup, game_id, grade_date, boxscore, player_id_to_name)
-                fetched += added
-                print(f"      📦 Boxscore {game_id} ({grade_date}): {added} player rows")
-                time.sleep(0.2)
-            except Exception as e:
-                print(f"      ⚠️ Boxscore fetch failed for {game_id}: {e}")
-
-    # Step 4: For any still-missing player/date rows, fetch per-player game logs as backup
-    for player_name in players_needed:
-        unresolved_dates = [
-            gdate for gdate in grade_dates_missing
-            if (player_name, gdate) not in box_lookup
-        ]
-        if not unresolved_dates:
-            continue
-        pid = player_id_map.get(player_name)
-        if not pid:
-            # Try case-insensitive match
-            for pn, pi in player_id_map.items():
-                if pn.lower() == player_name.lower():
-                    pid = pi
-                    break
-        if not pid:
-            print(f"      ⚠️ No player ID for: {player_name}")
-            continue
-        
-        try:
-            # Fetch game logs (try playoffs first, then regular season)
-            for gt in [3, 2]:
-                resp = requests.get(f"{NHL_API}/player/{pid}/game-log/{CURRENT_SEASON}/{gt}", timeout=15)
-                if resp.status_code != 200:
-                    continue
-                logs = resp.json().get("gameLog", [])
-                if not logs:
-                    continue
-                
-                for g in logs:
-                    gdate = g.get("gameDate", "")
-                    if gdate not in unresolved_dates:
-                        continue
-                    
-                    key = (player_name, gdate)
-                    if key in box_lookup:
-                        continue
-                    
-                    needs_goalie_stats = bool(player_needed_props.get(player_name, set()) & {'SV', 'GA', 'SA', 'SV_PCT', 'W', 'SO'})
-                    is_goalie_log = needs_goalie_stats or any(k in g for k in ['saves', 'shotsAgainst', 'goalsAgainst', 'savePctg'])
-                    if is_goalie_log:
-                        saves = safe_float(g.get("saves"), 0) or 0
-                        goals_against = safe_float(g.get("goalsAgainst"), 0) or 0
-                        shots_against = safe_float(g.get("shotsAgainst"), saves + goals_against) or 0
-                        save_pct = safe_float(g.get("savePctg"), 0)
-                        win_val = 1.0 if str(g.get("decision", "")).upper().startswith("W") or str(g.get("decision", "")).upper() == "WIN" else 0.0
-                        shutout = 1.0 if safe_float(g.get("shutout"), 0) or str(g.get("shutout", "")).upper() in {"TRUE", "YES"} else 0.0
-                        box_lookup[key] = {
-                            'SV': float(saves),
-                            'GA': float(goals_against),
-                            'SA': float(shots_against),
-                            'SV_PCT': float(save_pct or 0),
-                            'W': float(win_val),
-                            'SO': float(shutout),
-                            'DK_FP': safe_float(g.get("fantasyPoints"), 0),
-                            'UD_FP': safe_float(g.get("fantasyPoints"), 0),
-                        }
-                        fetched += 1
-                        print(f"      ✅ {player_name} {gdate}: {box_lookup[key]['SV']:.0f} SV, {box_lookup[key]['GA']:.0f} GA")
-                    else:
-                        goals = int(g.get("goals", 0))
-                        assists = int(g.get("assists", 0))
-                        shots = int(g.get("shots", 0))
-                        blocks = int(g.get("blockedShots", 0))
-                        hits_val = int(g.get("hits", 0))
-                        ppp = int(g.get("powerPlayPoints", 0) if "powerPlayPoints" in g else 
-                                  (g.get("powerPlayGoals", 0) + g.get("powerPlayAssists", 0) if "powerPlayGoals" in g else 0))
-                        
-                        box_lookup[key] = {
-                            'G': float(goals),
-                            'A': float(assists),
-                            'PTS': float(g.get("points", goals + assists)),
-                            'SOG': float(shots),
-                            'BLK': float(blocks),
-                            'HITS': float(hits_val),
-                            'PPP': float(ppp),
-                            'PIM': safe_float(g.get("pim"), 0),
-                            'DK_FP': round(goals*8.5 + assists*5 + shots*1.5 + blocks*1.3, 1),
-                            'UD_FP': round(goals*6 + assists*4 + ppp*0.5 + shots + hits_val*0.5 + blocks, 1),
-                        }
-                        fetched += 1
-                        print(f"      ✅ {player_name} {gdate}: {box_lookup[key]['PTS']:.0f} PTS, {box_lookup[key]['SOG']:.0f} SOG, {box_lookup[key]['DK_FP']:.1f} DK_FP")
-            
-            time.sleep(0.2)
-        except Exception as e:
-            print(f"      ⚠️ Failed: {player_name} — {e}")
-    
-    box_date_set = set(d for _, d in box_lookup.keys())
-    print(f"   📦 Fetched {fetched} new entries. Total: {len(box_lookup)}")
+            response = requests.get(f"{NHL_API}/gamecenter/{gid}/boxscore", timeout=15)
+            response.raise_for_status()
+            box_cache[gid] = response.json()
+        except Exception as exc:
+            print(f"   ⚠️ Box score unavailable for {gid}: {exc}")
+            box_cache[gid] = None
+    return player_stats(pick, game, box_cache[gid], identity_ids)
 
 # --- 5. GRADE EACH PICK ---
 print("\n" + "=" * 60)
@@ -921,32 +707,35 @@ for idx, pick in ungraded.iterrows():
         line_val = 0.5
         print(f"   ℹ️ {player} ({date}) — missing line for {prop_type}, defaulting to 0.5")
 
-    # Try exact name match first, then case-insensitive
-    box = find_box_score(box_lookup, player, date)
-
     sheet_row = int(idx) + 2
-    date_has_logs = date in box_date_set
-
+    box = official_stats(pick)
     if box is None:
-        if not date_has_logs:
-            print(f"   ⏳ {player} ({date}) — logs for this date are not available yet; leaving ungraded for retry")
-            continue
-        updates.append({'range': f'{col_letter(actual_col)}{sheet_row}', 'value': 'DNP'})
-        updates.append({'range': f'{col_letter(hit_col)}{sheet_row}', 'value': 'DNP'})
-        if result_col is not None:
-            updates.append({'range': f'{col_letter(result_col)}{sheet_row}', 'value': 'DNP'})
-        dnp += 1
-        print(f"   ⬜ {player} ({date}) — DNP / No box score found")
+        # An unavailable player/game is not proof of nonparticipation. Retried
+        # DNPs become pending; blank records remain blank until verified.
+        if str(pick.get('HIT') or '').strip().upper() == 'DNP':
+            for col in (actual_col, hit_col, result_col):
+                if col is not None:
+                    updates.append({'range': f'{col_letter(col)}{sheet_row}', 'value': ''})
+        not_found += 1
+        print(f"   ⏳ {player} ({date}) — identity/game/participation unavailable; left pending")
         continue
 
     actual = box.get(prop_type)
     if actual is None:
+        if str(pick.get('HIT') or '').strip().upper() == 'DNP':
+            for col in (actual_col, hit_col, result_col):
+                if col is not None:
+                    updates.append({'range': f'{col_letter(col)}{sheet_row}', 'value': ''})
         not_found += 1
         print(f"   ❓ {player} ({date}) — prop_type '{prop_type}' not found in box score")
         print(f"      Available stats: {', '.join(box.keys())}")
         continue
 
     actual = safe_float(actual)
+    if actual is None or line_val is None or lean not in ('OVER', 'UNDER', 'FADE'):
+        not_found += 1
+        print(f"   ⏳ {player} ({date}) — statistic, line or side unavailable; left pending")
+        continue
     hit_str, result_str = grade_pick(actual, line_val, lean)
     if hit_str == 'PUSH':
         pushes += 1
