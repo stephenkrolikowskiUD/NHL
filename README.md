@@ -388,3 +388,14 @@ line was confirmed. There is **no automatic promotion switch**. Enabling the
 free feed for recommendations requires a separate reviewed code change.
 The paid connector remains optional/inactive; its `Role_Feed_Status` is
 separate from these new free-feed tabs.
+
+Identity matching now supports reviewed NHL-ID-bound aliases for Savoie,
+Montembeault, Mahura, Ritchie and Kessel. Team membership and the canonical
+roster name must still match. Known roster positions can distinguish namesakes
+in projected skater groups; an ambiguous injury-list name remains unresolved.
+Missing roster identities are not guessed, and all verification/recommendation
+flags remain false. Identity resolution does not confirm the reported role.
+
+New numerical selections write `CONSENSUS_COUNT=1`, `CONSENSUS_RUNS=1` and a
+blank `CONSENSUS_TAG`: one deterministic selection pass, not multi-model
+agreement. Existing historical selections are not backfilled or re-ranked.

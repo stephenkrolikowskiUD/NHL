@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from nhl_free_roles import (MODE, OBS_COLUMNS, collect, parse_report, publish_observation, read_page,
+from nhl_free_roles import (MODE, OBS_COLUMNS, collect, identity_candidates, parse_report, publish_observation, read_page,
                             report_urls, run_observer)
 from role_history import attach, retain
 
@@ -46,6 +46,51 @@ class Response:
 
 
 class FreeRoleTests(unittest.TestCase):
+    def test_reviewed_alias_requires_id_name_and_team(self):
+        player = dict(id=8483512, player_name='Matt Savoie', team_abbr='EDM')
+        self.assertEqual(identity_candidates([player], 'EDM', 'Matthew Savoie', 'F1'), [player])
+        self.assertEqual(identity_candidates([player], 'BUF', 'Matthew Savoie', 'F1'), [])
+        self.assertEqual(identity_candidates([{**player, 'id': 123}], 'EDM', 'Matthew Savoie', 'F1'), [])
+        self.assertEqual(identity_candidates([{**player, 'player_name': 'Other Person'}], 'EDM', 'Matthew Savoie', 'F1'), [])
+
+    def test_namesake_position_does_not_guess_injured_identity(self):
+        players = [dict(id=1, player_name='Elias Pettersson', team_abbr='VAN', position='C'),
+                   dict(id=2, player_name='Elias Pettersson', team_abbr='VAN', position='D')]
+        self.assertEqual(identity_candidates(players, 'VAN', 'Elias Pettersson', 'D1'), [players[1]])
+        self.assertEqual(len(identity_candidates(players, 'VAN', 'Elias Pettersson', '')), 2)
+        players[0].pop('position')
+        self.assertEqual(len(identity_candidates(players, 'VAN', 'Elias Pettersson', 'D1')), 2)
+
+    def test_numeric_selection_has_single_pass_consensus_metadata(self):
+        tree = ast.parse(Path('NHLEngine5-4.py').read_text())
+        payloads = [node for node in ast.walk(tree) if isinstance(node, ast.Dict)
+                    and any(isinstance(k, ast.Constant) and k.value == 'SELECTION_POLICY' for k in node.keys)]
+        self.assertEqual(len(payloads), 1)
+        values = {k.value: v for k, v in zip(payloads[0].keys, payloads[0].values) if isinstance(k, ast.Constant)}
+        self.assertEqual(ast.literal_eval(values['CONSENSUS_COUNT']), 1)
+        self.assertEqual(ast.literal_eval(values['CONSENSUS_RUNS']), '1')
+        self.assertEqual(ast.literal_eval(values['CONSENSUS_TAG']), '')
+
+    def test_namesakes_in_report_preserve_ambiguous_injury_and_safety_flags(self):
+        self.roster[12].update(player_name='Elias Pettersson', position='D')
+        self.roster.append(dict(id=987654, player_name='Elias Pettersson', team_abbr='COL', position='C'))
+        self.paragraphs = [p.replace('COL Player13', 'Elias Pettersson') for p in self.paragraphs]
+        self.paragraphs[self.paragraphs.index('Injured: None')] = 'Injured: Elias Pettersson (hand)'
+        rows, _ = self.parse()
+        named = [r for r in rows if r['PLAYER_NAME'] == 'Elias Pettersson']
+        self.assertEqual([r['MATCH_STATUS'] for r in named], ['MATCHED', 'AMBIGUOUS'])
+        self.assertEqual(named[1]['PLAYER_ID'], '')
+        self.assertTrue(all(not r['RECOMMENDATION_ALLOWED'] and not r['ROLE_VERIFIED'] for r in named))
+
+    def test_alias_and_canonical_duplicate_are_conflicting(self):
+        self.roster[0].update(id=8483512, player_name='Matt Savoie')
+        self.paragraphs = [p.replace('COL Player1 --', 'Matt Savoie --') for p in self.paragraphs]
+        self.paragraphs[self.paragraphs.index('Injured: None')] = 'Injured: Matthew Savoie (hand)'
+        rows, _ = self.parse()
+        named = [r for r in rows if 'Savoie' in r['PLAYER_NAME']]
+        self.assertEqual(len(named), 2)
+        self.assertTrue(all(r['MATCH_STATUS'] == 'CONFLICT' and not r['PLAYER_ID'] for r in named))
+
     def setUp(self):
         self.paragraphs, self.roster, self.schedule = fixtures()
 

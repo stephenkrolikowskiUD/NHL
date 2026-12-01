@@ -1798,6 +1798,8 @@ for pk in eligible:
         'GAME_DATE': TODAY, 'DATE': TODAY, 'SEASON_ID': CURRENT_SEASON,
         'COMMENCE_TIME': team_start_times.get(pk['team'], ''),
         'RUN_NUMBER': today_run_number,
+        # One deterministic pass, not independent model agreement or daily reruns.
+        'CONSENSUS_COUNT': 1, 'CONSENSUS_RUNS': '1', 'CONSENSUS_TAG': '',
         'RUN_TIME': datetime.now(EASTERN).strftime('%Y-%m-%d %I:%M %p %Z'),
         'rank': len(daily_picks)+1, 'matchup': pk['game'],
         'reasoning': pk['rationale'], 'injury_context': 'Not modeled',

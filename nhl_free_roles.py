@@ -130,6 +130,36 @@ def split_people(text):
     return [part.strip() for part in clean.split(',') if part.strip()]
 
 
+# Reviewed against official NHL season rosters; never expand nicknames globally.
+NAME_ALIASES = {
+    '8483512': ('Matt Savoie', 'Matthew Savoie'),
+    '8478470': ('Samuel Montembeault', 'Sam Montembeault'),
+    '8479372': ('Josh Mahura', 'Joshua Mahura'),
+    '8484221': ('Calum Ritchie', 'Cal Ritchie'),
+    '8482516': ('Matthew Kessel', 'Matt Kessel'),
+}
+
+
+def identity_candidates(roster, team, name, role):
+    found = []
+    for player in roster:
+        if player.get('team_abbr') != team:
+            continue
+        pid = str(player.get('id') or player.get('player_id') or '')
+        names = {norm(player.get('player_name'))}
+        aliases = NAME_ALIASES.get(pid, ())
+        if names.intersection(norm(alias) for alias in aliases):
+            names.update(norm(alias) for alias in aliases)
+        if norm(name) in names:
+            found.append(player)
+    if len(found) > 1 and role:
+        positions = {'D'} if role.startswith('D') else {'C', 'L', 'R', 'LW', 'RW', 'F'} if role.startswith('F') else {'G'}
+        # Position can distinguish namesakes only when every candidate has one.
+        if all(p.get('position') for p in found):
+            found = [p for p in found if p['position'] in positions]
+    return found
+
+
 def parse_report(html, source, day, now, schedule, roster):
     if source not in report_urls('<a href="'+source+'">report</a>', day):
         raise ValueError('Report URL does not match requested day')
@@ -221,13 +251,19 @@ def parse_report(html, source, day, now, schedule, roster):
             counts[norm(name)] += 1
         team_rows = []
         for name, role, availability in listed:
-            found = identities[(team, norm(name))]
+            found = identity_candidates(roster, team, name, role)
             unique = len(found) == 1 and bool(found[0].get('id') or found[0].get('player_id'))
             match = 'MATCHED' if unique else ('AMBIGUOUS' if len(found) > 1 else 'UNMATCHED')
             issues = []
-            if counts[norm(name)] > 1:
+            same_name_ids = {str(p.get('id') or p.get('player_id') or '')
+                             for p in identities[(team, norm(name))]}
+            if counts[norm(name)] > 1 and len(same_name_ids) <= 1:
                 match = 'CONFLICT'
                 issues.append('Player appears in conflicting or repeated sections')
+            if unique and norm(name) != norm(found[0].get('player_name')):
+                issues.append('Reviewed NHL ID-bound name alias')
+            if unique and len(identities[(team, norm(name))]) > 1:
+                issues.append('Namesake resolved by roster position')
             if match != 'MATCHED':
                 issues.append('Identity needs review; no fuzzy match applied')
             units = pp.get(norm(name), set())
@@ -240,11 +276,16 @@ def parse_report(html, source, day, now, schedule, roster):
                 issues.append('Listing order is not starter confirmation')
             team_rows.append(dict(zip(OBS_COLUMNS, [
                 MODE, day, str(game.get('GAME_ID', '')), team, name,
-                str(found[0].get('id') or found[0].get('player_id')) if unique else '',
+                str(found[0].get('id') or found[0].get('player_id')) if match == 'MATCHED' else '',
                 match, role, unit, availability, 'PROJECTED' if role else 'REPORTED',
                 source, published.isoformat() if published else '', modified.isoformat() if modified else '',
                 now.isoformat(), start.isoformat(), before_start, digest, False, False, False,
                 '; '.join(issues)])))
+        resolved_ids = [r['PLAYER_ID'] for r in team_rows if r['PLAYER_ID']]
+        for row in team_rows:
+            if row['PLAYER_ID'] and resolved_ids.count(row['PLAYER_ID']) > 1:
+                row['MATCH_STATUS'], row['PLAYER_ID'] = 'CONFLICT', ''
+                row['NOTES'] += '; Same player ID appears in multiple sections'
         missing = sum(r['MATCH_STATUS'] != 'MATCHED' for r in team_rows)
         if not pp:
             notes.append('PP units not reported')
@@ -386,6 +427,7 @@ def main():
         response.raise_for_status()
         for group in ('forwards', 'defensemen', 'goalies'):
             roster.extend(dict(id=p['id'], team_abbr=team,
+                               position=p.get('positionCode', ''),
                                player_name=p['firstName']['default']+' '+p['lastName']['default'])
                           for p in response.json().get(group, []))
     result = collect(args.date, datetime.now(timezone.utc), schedule, roster)
