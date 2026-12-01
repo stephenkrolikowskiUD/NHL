@@ -1,6 +1,6 @@
 """
 🏒 NHL DFS ENGINE v1.2 — 5-4 Baseline
-Architecture: NHL API + Odds API + Gemini → Google Sheets → GitHub Pages HTML
+Architecture: NHL API + Odds API + numerical research → Google Sheets → GitHub Pages HTML
 Run in Google Colab. Same pattern as NBA v8.5 and MLB v1.3.0.
 
 v1.2 changes from v1.1:
@@ -28,7 +28,8 @@ import numpy as np
 from google.oauth2.service_account import Credentials
 from run_logger import RunLogger
 from publication_ledger import identify, publish_receipts
-from nhl_research import annotate_log, season_rows, season_summary, capture_pick_price, eligible_market_picks
+from nhl_research import (annotate_log, season_rows, season_summary, capture_pick_price,
+                          eligible_market_picks, rank_market_candidates, cap_ranked_candidates, NUMERIC_POLICY, workload_context)
 
 # ═══════════════════════════════════════════════
 # 🔑 API KEYS — Loaded from Colab userdata (or prompted)
@@ -52,11 +53,6 @@ def load_secret(name, prompt_text=None, allow_missing=False):
     return getpass.getpass(prompt_text or f"Paste your {name}: ")
 
 ODDS_API_KEY = load_secret('ODDS_API_KEY', '🔑 Paste your Odds API Key: ')
-GEMINI_API_KEY = load_secret('GEMINI_API_KEY', allow_missing=True)
-if GEMINI_API_KEY:
-    print("🔐 Gemini API key ready!")
-else:
-    print("⚠️ No Gemini API key found — AI picks will be skipped.")
 
 SHEET_ID = "1OpER7aRmMFWyxMONdg_LqiyQ47cA3dWRSR8UEQH8FIM"
 EASTERN = ZoneInfo("America/New_York")
@@ -233,7 +229,7 @@ def clean_cell(val):
 
 def safe_upload(name, rows):
     """Upload data to a named sheet tab (overwrite)"""
-    if not rows:
+    if not rows and name != 'Under_Research':
         print(f"  ⚠️ No data for {name}, skipping")
         return
     validate_sheet_schema(name, rows)
@@ -241,7 +237,7 @@ def safe_upload(name, rows):
         ws = wb.worksheet(name)
     except gspread.exceptions.WorksheetNotFound:
         ws = wb.add_worksheet(title=name, rows=max(len(rows)+1, 100), cols=40)
-    headers = list(dict.fromkeys(key for row in rows for key in row))
+    headers = list(dict.fromkeys(key for row in rows for key in row)) or ['player', 'prop_type', 'line', 'lean', 'WORKLOAD_DATE', 'WORKLOAD_STATUS', 'WORKLOAD_REASON', 'RECOMMENDATION_STATUS']
     if ws.col_count < len(headers) or ws.row_count < len(rows) + 1:
         ws.resize(rows=max(ws.row_count, len(rows)+1), cols=max(ws.col_count, len(headers)))
     clean_rows = [[clean_cell(r.get(h, "")) for h in headers] for r in rows]
@@ -1723,17 +1719,41 @@ except Exception as e:
 
 
 # ═══════════════════════════════════════════════
-# 🤖 STEP 8: GEMINI AI PICKS (v1.2: new google-genai SDK)
+# STEP 8: NUMERICAL RESEARCH PICKS (unvalidated market-prior baseline)
 # ═══════════════════════════════════════════════
-print("\n🤖 Generating Gemini AI picks...")
+print("\nGenerating numerical research picks...")
 
 daily_picks = []
+workload_time = datetime.now(EASTERN)
+import nhl_roles
+from role_history import read_history, retain, attach
+saved_roles = read_history(wb)
+fetched_roles, role_errors = nhl_roles.fetch_roles(TODAY, workload_time, team_start_times, CURRENT_SEASON)
+retained_roles = retain(saved_roles or [], fetched_roles, workload_time)
+skater_tonight, _ = attach(skater_tonight, [], fetched_roles, TODAY, 'NHL')
+goalie_tonight, _ = attach(goalie_tonight, [], fetched_roles, TODAY, 'NHL')
+_, skater_logs = attach([], skater_logs, retained_roles, TODAY, 'NHL')
+_, goalie_logs = attach([], goalie_logs, retained_roles, TODAY, 'NHL')
+for error in role_errors:
+    print('Role feed warning: ' + error)
+if saved_roles is not None and retained_roles:
+    safe_upload('Role_History', retained_roles)
+safe_upload('Role_Feed_Status', [{
+    'DATE': TODAY, 'SOURCE': 'SportsDataIO NHL', 'CHECKED_AT': workload_time.isoformat(),
+    'CURRENT_PLAYERS': len(fetched_roles), 'WARNINGS': '; '.join(role_errors),
+    'HISTORY_READ_OK': saved_roles is not None}])
+for kind_name, roster_rows in [('skater', skater_tonight), ('goalie', goalie_tonight)]:
+    for row in roster_rows:
+        row['ROLE_FEED_NOTE'] = '; '.join(role_errors)
+        row.update(workload_context(skater_logs + goalie_logs,
+                   {**row, 'player_type': kind_name}, workload_time, CURRENT_SEASON, GAME_TYPE))
 from accuracy_archive import archive
 archive('NHL', 'inputs', runlog.run_id, {
     'slate_date': TODAY, 'schedule': schedule_rows,
     'skaters': skater_tonight, 'goalies': goalie_tonight,
     'skater_history': skater_logs, 'goalie_history': goalie_logs,
     'skater_splits': skater_splits, 'goalie_splits': goalie_splits,
+    'role_observations': fetched_roles, 'role_feed_errors': role_errors,
     'props': all_props, 'all_book_props': df_all_books,
 })
 existing_daily_picks = load_existing_daily_picks("Daily_Picks", TODAY)
@@ -1750,507 +1770,37 @@ existing_run_numbers = pd.to_numeric(existing_daily_picks.get("RUN_NUMBER", pd.S
 today_run_number = int(existing_run_numbers.max()) + 1 if not existing_run_numbers.empty else 1
 refresh_clv_daily_picks("Daily_Picks", TODAY, all_props, datetime.now(EASTERN).strftime("%Y-%m-%d %I:%M %p %Z"))
 
-if GEMINI_API_KEY and len(games) > 0 and (len(skater_tonight) > 0 or len(goalie_tonight) > 0):
-    try:
-        from google import genai
-        from google.genai import types
-        client = genai.Client(api_key=GEMINI_API_KEY)
-        gen_config = types.GenerateContentConfig(temperature=0.7, max_output_tokens=8192)
-
-        fallback_used = "props"
-        print(f"  Total skaters tonight: {len(skater_tonight)}")
-        print(f"  Total goalies tonight: {len(goalie_tonight)}")
-        deduped_map = {}
-        for sk in skater_tonight:
-            sk = sk.copy()
-            sk["player_type"] = "skater"
-            name_norm = normalize_player_name(sk.get("player_name"))
-            if not name_norm:
-                continue
-            current = deduped_map.get(name_norm)
-            if current is None or float(sk.get("Seas_UD_FP", 0) or 0) > float(current.get("Seas_UD_FP", 0) or 0):
-                deduped_map[name_norm] = sk
-        deduped_skaters = list(deduped_map.values())
-        print(f"  Skaters after dedupe: {len(deduped_skaters)}")
-        print(f"  Skaters after status filter: {len(deduped_skaters)}")
-        deduped_goalie_map = {}
-        for gk in goalie_tonight:
-            gk = gk.copy()
-            gk["player_type"] = "goalie"
-            name_norm = normalize_player_name(gk.get("player_name"))
-            if not name_norm:
-                continue
-            current = deduped_goalie_map.get(name_norm)
-            if current is None or float(gk.get("Seas_UD_FP", 0) or 0) > float(current.get("Seas_UD_FP", 0) or 0):
-                deduped_goalie_map[name_norm] = gk
-        deduped_goalies = list(deduped_goalie_map.values())
-        print(f"  Goalies after dedupe: {len(deduped_goalies)}")
-        logs_by_player = defaultdict(list)
-        for g in season_rows(skater_logs, CURRENT_SEASON, GAME_TYPE):
-            logs_by_player[normalize_player_name(g.get("player_name"))].append(g)
-        skaters_with_logs = [p for p in deduped_skaters if logs_by_player.get(normalize_player_name(p.get("player_name")))]
-        print(f"  Skaters with logs: {len(skaters_with_logs)}")
-        goalie_logs_by_player = defaultdict(list)
-        for g in season_rows(goalie_logs, CURRENT_SEASON, GAME_TYPE):
-            goalie_logs_by_player[normalize_player_name(g.get("player_name"))].append(g)
-        goalies_with_logs = [p for p in deduped_goalies if goalie_logs_by_player.get(normalize_player_name(p.get("player_name")))]
-        print(f"  Goalies with logs: {len(goalies_with_logs)}")
-        props_by_player = defaultdict(list)
-        for pr in all_props:
-            pname = normalize_player_name(pr.get("PLAYER_NAME"))
-            if pname:
-                props_by_player[pname].append(pr)
-        skaters_with_props = [p for p in skaters_with_logs if props_by_player.get(normalize_player_name(p.get("player_name")))]
-        print(f"  Skaters after props filter: {len(skaters_with_props)}")
-        goalies_with_props = [p for p in goalies_with_logs if props_by_player.get(normalize_player_name(p.get("player_name")))]
-        print(f"  Goalies after props filter: {len(goalies_with_props)}")
-        if goalies_with_logs:
-            tonight_goalie_names = [g.get("player_name", "") for g in goalies_with_logs if g.get("player_name")]
-            print(f"  🥅 Tonight goalie candidates: {', '.join(tonight_goalie_names[:10])}" + (" ..." if len(tonight_goalie_names) > 10 else ""))
-        goalie_prop_rows = [p for p in all_props if p.get("METRIC") in {"SV"}]
-        if goalie_prop_rows:
-            matched_goalie_norms = {normalize_player_name(g.get("player_name")) for g in goalies_with_props}
-            unmatched_goalie_props = []
-            for prop in goalie_prop_rows:
-                pname = prop.get("PLAYER_NAME", "")
-                pname_norm = normalize_player_name(pname)
-                if pname_norm not in matched_goalie_norms:
-                    unmatched_goalie_props.append(f"{pname} [{prop.get('METRIC')}] ({prop.get('BOOK', 'unknown')})")
-            if unmatched_goalie_props:
-                print(f"  ⚠️ Unmatched goalie props: {', '.join(unmatched_goalie_props[:12])}" + (" ..." if len(unmatched_goalie_props) > 12 else ""))
-            else:
-                print("  ✅ All fetched goalie props matched tonight's goalie pool")
-        if goalies_with_props:
-            goalie_prop_metric_counts = defaultdict(int)
-            for gk in goalies_with_props:
-                for prop in props_by_player.get(normalize_player_name(gk.get("player_name")), []):
-                    metric = prop.get("METRIC")
-                    if metric in {"SV"}:
-                        goalie_prop_metric_counts[metric] += 1
-            if goalie_prop_metric_counts:
-                goalie_prop_bits = ", ".join(f"{metric}:{count}" for metric, count in sorted(goalie_prop_metric_counts.items()))
-                print(f"  Goalie prop matches by metric: {goalie_prop_bits}")
-        top_skaters = sorted(skaters_with_props, key=lambda x: x.get("Seas_UD_FP", 0), reverse=True)[:46]
-        top_goalies = sorted(goalies_with_props, key=lambda x: x.get("Seas_UD_FP", 0), reverse=True)[:8]
-        top_players = top_skaters + top_goalies
-        if len(top_players) < 12 and (skaters_with_logs or goalies_with_logs):
-            fallback_used = "top players by season fantasy"
-            print("WARNING: Gemini pool empty or too small after props filter, falling back to top players by season fantasy points")
-            expanded = (
-                sorted(skaters_with_logs, key=lambda x: x.get("Seas_UD_FP", 0), reverse=True)[:46] +
-                sorted(goalies_with_logs, key=lambda x: x.get("Seas_UD_FP", 0), reverse=True)[:8]
-            )
-            merged = {normalize_player_name(p.get("player_name")): p for p in top_players}
-            for p in expanded:
-                merged.setdefault(normalize_player_name(p.get("player_name")), p)
-            top_players = list(merged.values())[:60]
-        if len(top_players) < 12 and (skaters_with_logs or goalies_with_logs):
-            fallback_used = "tonight players with logs"
-            print("WARNING: Gemini pool still too small after top-player expansion, falling back to tonight players with logs")
-            top_players = (
-                sorted(skaters_with_logs, key=lambda x: x.get("Seas_UD_FP", 0), reverse=True)[:46] +
-                sorted(goalies_with_logs, key=lambda x: x.get("Seas_UD_FP", 0), reverse=True)[:8]
-            )
-        if not top_players and (deduped_skaters or deduped_goalies):
-            fallback_used = "deduped tonight sheet"
-            print("WARNING: Gemini pool empty after log filtering, falling back to deduped tonight player sheet")
-            top_players = (
-                sorted(deduped_skaters, key=lambda x: x.get("Seas_UD_FP", 0), reverse=True)[:46] +
-                sorted(deduped_goalies, key=lambda x: x.get("Seas_UD_FP", 0), reverse=True)[:8]
-            )
-        top_players = sorted(top_players, key=lambda x: x.get("Seas_UD_FP", 0), reverse=True)
-        guaranteed_stars = top_players[:15]
-        star_top20_names = {normalize_player_name(p.get("player_name")) for p in top_players[:20]}
-        remaining_players = [p for p in top_players if normalize_player_name(p.get("player_name")) not in {normalize_player_name(s.get("player_name")) for s in guaranteed_stars}]
-        top_players = []
-        seen_players = set()
-        for p in guaranteed_stars + remaining_players:
-            pname_norm = normalize_player_name(p.get("player_name"))
-            if not pname_norm or pname_norm in seen_players:
-                continue
-            player_copy = dict(p)
-            player_copy["STAR"] = pname_norm in star_top20_names
-            top_players.append(player_copy)
-            seen_players.add(pname_norm)
-            if len(top_players) >= 60:
-                break
-        print(f"  Final players sent to Gemini: {len(top_players)}")
-        returning_player_map = {
-            normalize_player_name(p.get("player_name")): bool(p.get("RETURNING", False))
-            for p in top_players
-        }
-        # Build player summaries for Gemini (mixed skaters + goalies)
-        split_lookup = {normalize_player_name(sp["player_name"]): sp for sp in skater_splits}
-        goalie_split_lookup = {normalize_player_name(sp["player_name"]): sp for sp in goalie_splits}
-        def implied_prob_american(odds):
-            try:
-                odds = float(odds)
-            except (TypeError, ValueError):
-                return None
-            if odds > 0:
-                return 100.0 / (odds + 100.0)
-            if odds < 0:
-                return abs(odds) / (abs(odds) + 100.0)
-            return None
-
-        streak_ctx = ""
-        player_streak_map = {}
-        try:
-            streaks = get_streaks()
-            streak_lines = [f"{s['player']} — {s['stat']} streak: {s['streak']} games" for s in streaks if s['streak'] >= 3]
-            streak_ctx = "\n".join(streak_lines) if streak_lines else "No active streaks tonight."
-            for s in streaks:
-                if s.get('streak', 0) >= 3:
-                    player_streak_map.setdefault(normalize_player_name(s['player']), []).append(f"{s['stat']} x{s['streak']}")
-        except:
-            streak_ctx = "Streak data unavailable."
-
-        player_summaries = []
-        valid_player_map = {}
-        for p in top_players:
-            pname = p['player_name']
-            pname_norm = normalize_player_name(pname)
-            valid_player_map[pname_norm] = pname
-            props_for_player = props_by_player.get(pname_norm, [])
-            prop_str = ", ".join([f"{pr['METRIC']} {pr['DK_LINE']} (O:{pr['OVER_ODDS']})" for pr in props_for_player]) if props_for_player else "No props"
-            prop_signal_str = ""
-            is_goalie = p.get("player_type") == "goalie"
-            player_logs = goalie_logs_by_player.get(pname_norm, []) if is_goalie else logs_by_player.get(pname_norm, [])
-            signal_lines = []
-            for pr in props_for_player:
-                metric = normalize_prop_metric(pr.get('METRIC'))
-                metric = {"G_W": "W", "G_SV": "SV", "G_GA": "GA"}.get(metric, metric)
-                line_val = pd.to_numeric(pr.get('DK_LINE'), errors='coerce')
-                if metric and pd.notna(line_val) and len(player_logs) >= 3:
-                    vals = [float(g.get(metric, 0) or 0) for g in player_logs if g.get(metric) is not None]
-                    if len(vals) >= 3:
-                        hr = sum(v > line_val for v in vals) / len(vals)
-                        ip = implied_prob_american(pr.get('OVER_ODDS'))
-                        edge = (hr - ip) * 100 if ip is not None else None
-                        if bool(p.get("RETURNING", False)) and edge is not None:
-                            edge *= 0.5
-                        sig = f"{metric} {line_val:g} HR={hr*100:.0f}%"
-                        if edge is not None:
-                            sig += f" EV={edge:.0f}%"
-                        signal_lines.append(sig)
-            if signal_lines:
-                prop_signal_str = " | Best prop signals: " + "; ".join(signal_lines[:3])
-            gt = p.get('GAME_TOTAL', 0)
-            implied_total = p.get('IMPLIED_TOTAL', '')
-            spread = p.get('SPREAD', '')
-            loc = p.get('home_away_tonight', '')
-            split_bits = []
-            if is_goalie:
-                matchup_str = "Goalie matchup"
-                if gt: matchup_str += f" O/U:{gt}"
-                if implied_total not in ('', None): matchup_str += f" ITT:{implied_total}"
-                if spread: matchup_str += f" Spread:{spread}"
-                split_row = goalie_split_lookup.get(pname_norm, {})
-                if loc in ('Home', 'Away') and split_row:
-                    for stat in ["SV", "GA", "SV_PCT", "W"]:
-                        val = split_row.get(f"{stat}_{loc}")
-                        if val not in (None, ''):
-                            split_bits.append(f"{stat}={val}")
-            else:
-                opp_ga = p.get('OPP_GA_PG', 0)
-                opp_pk = p.get('OPP_PK_PCT', 0)
-                matchup_str = f"Opp GA/G:{opp_ga} PK%:{opp_pk}"
-                if gt: matchup_str += f" O/U:{gt}"
-                if implied_total not in ('', None): matchup_str += f" ITT:{implied_total}"
-                if spread: matchup_str += f" Spread:{spread}"
-                split_row = split_lookup.get(pname_norm, {})
-                if loc in ('Home', 'Away') and split_row:
-                    for stat in ["PTS", "SOG", "BLK", "HITS"]:
-                        val = split_row.get(f"{stat}_{loc}")
-                        if val not in (None, ''):
-                            split_bits.append(f"{stat}={val}")
-            split_str = f" | Tonight {loc} split: {' '.join(split_bits[:4])}" if split_bits else ""
-            streak_bits = player_streak_map.get(pname_norm, [])
-            streak_str = f" | Streaks: {', '.join(streak_bits[:3])}" if streak_bits else ""
-            sample_str = f" | Current season games: {p.get('CURRENT_SEASON_GP', 0)}; prior season games: {p.get('PRIOR_SEASON_GP', 0)}. Recent averages use current season only."
-            if bool(p.get("RETURNING", False)):
-                sample_str += f" | SAMPLE FLAG: RETURNING (L5 games={int(p.get('L5_GAMES_PLAYED', 0) or 0)}, last7={int(p.get('GAMES_LAST_7D', 0) or 0)})"
-            elif bool(p.get("LIMITED_SAMPLE", False)):
-                sample_str += f" | SAMPLE FLAG: LIMITED_SAMPLE (L5 games={int(p.get('L5_GAMES_PLAYED', 0) or 0)})"
-            if is_goalie:
-                player_summaries.append(
-                    f"{pname} [GOALIE] ({p['team_abbr']} vs {p.get('opp_abbr_tonight','?')}) | "
-                    f"{'STAR | ' if bool(p.get('STAR', False)) else ''}"
-                    f"Seas: {p.get('Seas_SV',0):.2f}SV {p.get('Seas_GA',0):.2f}GA {p.get('Seas_SV_PCT',0):.3f}SV% {p.get('Seas_W',0):.2f}W {p.get('Seas_UD_FP',0):.1f}UD_FP | "
-                    f"L3: {p.get('L3_SV',0):.2f}SV {p.get('L3_GA',0):.2f}GA {p.get('L3_SV_PCT',0):.3f}SV% {p.get('L3_W',0):.2f}W {p.get('L3_UD_FP',0):.1f}UD_FP | "
-                    f"Starter status: {p.get('starter_status','roster')} | {matchup_str}{split_str}{streak_str}{sample_str} | Props: {prop_str}{prop_signal_str}"
-                )
-            else:
-                goalie_status = p.get('opp_goalie_status', '')
-                opp_goalie_logs = goalie_logs_by_player.get(normalize_player_name(p.get('opp_goalie_name', '')), [])
-                if opp_goalie_logs:
-                    opp_goalie_svp = round(sum(float(g.get('SV_PCT', 0) or 0) for g in opp_goalie_logs) / len(opp_goalie_logs), 3)
-                else:
-                    opp_goalie_svp = 0
-                player_summaries.append(
-                    f"{pname} [SKATER] ({p['team_abbr']} vs {p.get('opp_abbr_tonight','?')}) | "
-                    f"{'STAR | ' if bool(p.get('STAR', False)) else ''}"
-                    f"Seas: {p.get('Seas_PTS',0):.2f}P {p.get('Seas_G',0):.2f}G {p.get('Seas_A',0):.2f}A {p.get('Seas_SOG',0):.2f}SOG {p.get('Seas_BLK',0):.2f}BLK {p.get('Seas_HITS',0):.2f}HIT {p.get('Seas_UD_FP',0):.1f}UD_FP | "
-                    f"L3: {p.get('L3_PTS',0):.2f}P {p.get('L3_G',0):.2f}G {p.get('L3_SOG',0):.2f}SOG {p.get('L3_BLK',0):.2f}BLK {p.get('L3_HITS',0):.2f}HIT {p.get('L3_UD_FP',0):.1f}UD_FP | "
-                    f"vs {p.get('opp_goalie_name','TBD')}{f' ({goalie_status})' if goalie_status else ''} SV%:{opp_goalie_svp:.3f} | {matchup_str}{split_str}{streak_str}{sample_str} | Props: {prop_str}{prop_signal_str}"
-                )
-        archive('NHL', 'candidate-context', runlog.run_id, {
-            'slate_date': TODAY, 'player_summaries': player_summaries})
-        prompt = f"""You are an NHL props analyst. Today is {TODAY}. NHL {'Playoffs' if GAME_TYPE==3 else 'Regular Season'}.
-
-Current-season samples are separate from prior history. Zero games means unavailable evidence, not zero talent. Do not infer role or injuries from a small sample.
-Here are {len(player_summaries)} players playing tonight with their season averages, L5/L3 averages, home/away splits, active streaks, prop hit-rate/EV signals, Underdog fantasy points, matchup context, and DK prop lines:
-
-{chr(10).join(player_summaries)}
-
-ACTIVE PROP STREAKS:
-{streak_ctx}
-
-RULES:
-- CRITICAL: ONLY pick players from the data above. Do NOT include any player not in the list.
-- Return up to 10 research selections as a JSON array; return fewer or [] when evidence is insufficient.
-- Use LEAN for every selection. AI confidence is not a calibrated probability.
-- Players flagged RETURNING have depressed lines due to injury/absence. Their season averages may not represent their current usage. Treat with extreme caution — do NOT SMASH these players.
-- STAR players are the top 20 by season UD fantasy points in tonight's valid prop pool.
-- Do not impose a star-player quota.
-- Available prop types: PTS, G, SOG, PPP, HITS, SV
-- A and BLK are outside the current supported selection policy.
-- Do NOT pick UD_FP or any fantasy-points metric — these are not pickable props
-- Skaters can only get skater props. Goalies can only get goalie props (SV).
-- DIVERSIFY prop types: max 3 picks of the same prop type per slate.
-- Max 3 goalie props per slate.
-- Do not impose a goalie quota.
-- Use only supplied quoted market lines. Skip missing lines; never substitute an average or projection.
-- When listed prop signals show strong hit rate and positive EV, give those props more weight.
-- Evaluate both sides at their quoted prices without a side quota or historical winner preference.
-- A and BLK are blacklisted (see above). Do not pick these under any circumstances.
-
-For each pick:
-- rank (1-10)
-- player (exact name from data)
-- team (abbreviation)
-- game (e.g. "TOR @ BOS")
-- prop_type (must be one of: PTS, G, SOG, PPP, HITS, SV)
-- line (the exact supplied market line)
-- lean (OVER or UNDER)
-- confidence (LEAN)
-- rationale (1 sentence why, under 15 words)
-- Streaks and historical clear rates are descriptive, not evidence of calibrated reliability.
-- EV% matters when available from the listed prop signals — positive edge vs the book deserves more weight
-- Factor in opponent defense: high GA/G = leaky defense (good for overs), low PK% = weak penalty kill (boost PPP picks)
-- Opposing goalie statistics are context only; do not invent probability boosts.
-- High game totals (O/U 6.5+) favor offensive props
-- Home/away splits matter — compare tonight's location to the player's split before making a pick
-
-Example format:
-[{{"rank":1,"player":"PLAYER_NAME","team":"TEAM","game":"AWAY @ HOME","prop_type":"SOG","line":4.5,"lean":"OVER","confidence":"LEAN","rationale":"Quoted market with supporting historical context; prediction unvalidated."}}]
-
-IMPORTANT: Return ONLY the JSON array. No markdown, no preamble."""
-
-        print(f"  Fallback used: {fallback_used if top_players else 'none'}")
-        if not top_players:
-            print("  ⚠️ No usable player data — skipping Gemini.")
-            raw = ""
-            ai_picks = []
-        else:
-            consensus_pick_lists = []
-            consensus_temps = [0.35, 0.55, 0.75]
-            for run_idx, temp in enumerate(consensus_temps, start=1):
-                run_config = types.GenerateContentConfig(temperature=temp, max_output_tokens=8192)
-                print(f"  Calling Gemini API run {run_idx}/3 (temp={temp:.2f})...")
-                response = client.models.generate_content(
-                    model='gemini-2.5-flash-lite',
-                    contents=prompt,
-                    config=run_config
-                )
-                raw = response.text.strip()
-                try:
-                    run_picks = parse_gemini_json_array(raw)
-                    print(f"   ↳ {len(run_picks)} picks returned")
-                    consensus_pick_lists.append(run_picks)
-                except json.JSONDecodeError:
-                    print(f"   ⚠️ Run {run_idx} returned malformed JSON — ignoring that pass")
-            ai_picks = build_consensus_pick_pool(consensus_pick_lists)
-            consensus_hits = sum(1 for pk in ai_picks if int(pk.get('CONSENSUS_COUNT', 1) or 1) >= 2)
-            print(f"  🤝 Consensus merge: {len(ai_picks)} unique picks, {consensus_hits} appearing in 2+ runs")
-
-        # Filter hallucinated players
-        print(f"  Gemini picks before post-filter: {len(ai_picks)}")
-        bf = len(ai_picks)
-        dropped_names = []
-        filtered_ai_picks = []
-        for pk in ai_picks:
-            pname_norm = normalize_player_name(pk.get('player'))
-            if pname_norm not in valid_player_map:
-                dropped_names.append(pk.get('player', '?'))
-                continue
-            pk['player'] = valid_player_map[pname_norm]
-            filtered_ai_picks.append(pk)
-        ai_picks = filtered_ai_picks
-        archive('NHL', 'candidates-before-cap', runlog.run_id, {'picks': ai_picks})
-        dropped = bf - len(ai_picks)
-        print(f"  Gemini picks after post-filter: {len(ai_picks)}")
-        if dropped > 0:
-            print(f"  🚫 Dropped hallucinated picks: {dropped}")
-            if len(dropped_names) <= 20:
-                for name in dropped_names:
-                    print(f"     - {name}")
-            # Re-rank after filtering
-            for i, pk in enumerate(ai_picks):
-                pk['rank'] = i + 1
-        ai_picks = eligible_market_picks(
-            ai_picks, all_props, deduped_skaters + deduped_goalies,
-            team_start_times, datetime.now(EASTERN))
-        goalie_name_set = {normalize_player_name(g.get("player_name")) for g in deduped_goalies}
-        prop_type_counts = {}
-        goalie_pick_count = 0
-        filtered_by_prop = []
-        dropped_prop_caps = []
-        for pk in ai_picks:
-            prop_type = normalize_prop_metric(pk.get('prop_type'))
-            is_goalie_pick = normalize_player_name(pk.get('player')) in goalie_name_set
-            BLACKLISTED_NHL_PROPS = {"A", "BLK"}
-            if prop_type in BLACKLISTED_NHL_PROPS:
-                dropped_prop_caps.append(f"{pk.get('player', '?')} {prop_type} — blacklisted prop")
-                continue
-            max_for_type = 3
-            if prop_type_counts.get(prop_type, 0) >= max_for_type:
-                dropped_prop_caps.append(f"{pk.get('player', '?')} {prop_type} — per-type cap")
-                continue
-            if is_goalie_pick and goalie_pick_count >= 3:
-                dropped_prop_caps.append(f"{pk.get('player', '?')} {prop_type} — goalie cap")
-                continue
-            prop_type_counts[prop_type] = prop_type_counts.get(prop_type, 0) + 1
-            if is_goalie_pick:
-                goalie_pick_count += 1
-            filtered_by_prop.append(pk)
-        if dropped_prop_caps:
-            print(f"  🚫 Dropped {len(dropped_prop_caps)} extra prop-type picks")
-            for reason in dropped_prop_caps[:20]:
-                print(f"     - {reason}")
-        ai_picks = filtered_by_prop
-        if len(ai_picks) > 10:
-            dropped_depth = ai_picks[10:]
-            ai_picks = ai_picks[:10]
-            print(f"  🚫 Trimmed {len(dropped_depth)} lower-conviction picks to keep the slate at 10")
-            for pk in dropped_depth[:10]:
-                print(f"     - {pk.get('player', '?')} {pk.get('prop_type', '?')} {pk.get('lean', '?')}")
-        for i, pk in enumerate(ai_picks):
-            pk['rank'] = i + 1
-        if ai_picks:
-            for pk in ai_picks:
-                pk['confidence'] = normalize_confidence(pk.get('confidence'))
-                if returning_player_map.get(normalize_player_name(pk.get('player')), False) and pk['confidence'] == 'SMASH':
-                    pk['confidence'] = 'STRONG'
-            smash_seen = 0
-            max_smash = min(3, max(1, len(ai_picks) // 4 + (1 if len(ai_picks) >= 8 else 0)))
-            for pk in ai_picks:
-                if pk.get('confidence') == 'SMASH':
-                    smash_seen += 1
-                    if smash_seen > max_smash:
-                        pk['confidence'] = 'STRONG'
-        if bf > 0 and not ai_picks:
-            print("  WARNING: All Gemini picks were filtered out because none matched the normalized valid player pool")
-        print("  Gemini pool summary:")
-        print(f"     total tonight players: {len(skater_tonight) + len(goalie_tonight)}")
-        print(f"     after dedupe: {len(deduped_skaters)}")
-        print(f"     after status filter: {len(deduped_skaters)}")
-        print(f"     goalies after dedupe: {len(deduped_goalies)}")
-        print(f"     after props filter: {len(skaters_with_props) + len(goalies_with_props)}")
-        print(f"     fallback used: {fallback_used if top_players else 'none'}")
-        print(f"     final sent to Gemini: {len(top_players)}")
-        print(f"     picks before post-filter: {bf}")
-        print(f"     picks after post-filter: {len(ai_picks)}")
-        dropped_summary = dropped_names + dropped_prop_caps + ([f"{pk.get('player', '?')} {pk.get('prop_type', '?')} {pk.get('lean', '?')} — depth trim" for pk in dropped_depth] if 'dropped_depth' in locals() else [])
-        print(f"  ✅ {len(ai_picks)} AI picks generated")
-        if ai_picks:
-            top = ai_picks[0]
-            print(f"  🏆 #1: {top.get('player','?')} — {top.get('prop_type','?')} {top.get('lean','?')} {top.get('line','?')} ({top.get('confidence','?')})")
-            smash_ct = sum(1 for pk in ai_picks if pk.get('confidence','').upper() == 'SMASH')
-            print(f"  💪 {smash_ct} SMASH picks | {len(ai_picks) - smash_ct} standard")
-
-        # Enforce exact priced markets and future starts regardless of AI output.
-        ai_picks = eligible_market_picks(
-            ai_picks, all_props,
-            [{**r, 'player_type': 'skater'} for r in deduped_skaters]
-            + [{**r, 'player_type': 'goalie'} for r in deduped_goalies],
-            team_start_times, datetime.now(EASTERN))
-
-        # Format for Daily_Picks sheet
-        for pk in ai_picks:
-            data_source = (
-                "props_validated" if fallback_used == "props" else
-                "expanded_pool" if fallback_used == "top skaters by season fantasy" else
-                "stats_fallback" if fallback_used == "tonight skaters with logs" else
-                "expanded_pool"
-            )
-            pick_key = (
-                normalize_player_name(pk.get('player', '')),
-                str(pk.get('prop_type', '')).strip().upper(),
-                str(pk.get('lean', '')).strip().upper(),
-            )
-            if pick_key in seen_pick_keys:
-                print(f"  🔁 Skipping duplicate pick: {pk.get('player')} {pk.get('prop_type')} {pk.get('lean')}")
-                continue
-            seen_pick_keys.add(pick_key)
-            daily_picks.append({
-                **capture_pick_price(pk, all_props, datetime.now(EASTERN).isoformat()),
-                "GAME_DATE": TODAY,
-                "COMMENCE_TIME": team_start_times.get(pk.get("team", ""), ""),
-                "SEASON_ID": CURRENT_SEASON,
-                "DATE": TODAY,
-                "RUN_NUMBER": today_run_number,
-                "RUN_TIME": datetime.now(EASTERN).strftime("%Y-%m-%d %I:%M %p %Z"),
-                "rank": pk.get("rank", ""),
-                "SELECTION_POLICY": pk.get("SELECTION_POLICY", ""),
-                "player": pk.get("player", ""),
-                "team": pk.get("team", ""),
-                "game": pk.get("game", ""),
-                "matchup": pk.get("game", ""),
-                "prop_type": pk.get("prop_type", ""),
-                "line": pk.get("line", ""),
-                "lean": pk.get("lean", ""),
-                "confidence": pk.get("confidence", ""),
-                "rationale": pk.get("rationale", ""),
-                "reasoning": pk.get("rationale", ""),
-                "injury_context": pk.get("injury_context", ""),
-                "DATA_SOURCE": data_source,
-                "source": data_source,
-                "CONSENSUS_COUNT": pk.get("CONSENSUS_COUNT", 1),
-                "CONSENSUS_RUNS": pk.get("CONSENSUS_RUNS", "1"),
-                "CONSENSUS_TAG": pk.get("CONSENSUS_TAG", ""),
-                "CLV_OPEN_LINE": pk.get("line", ""),
-                "CLV_LATEST_LINE": pk.get("line", ""),
-                "CLV_DELTA": 0.0,
-                "CLV_LAST_UPDATE": datetime.now(EASTERN).strftime("%Y-%m-%d %I:%M %p %Z"),
-                "HIT": "",
-                "ACTUAL_STAT": "",
-                "RESULT": "",
-            })
-        prop_dist = pd.Series([normalize_prop_metric(pk.get('prop_type')) for pk in ai_picks]).value_counts().to_dict() if ai_picks else {}
-        lean_series = pd.Series([str(pk.get('lean', '')).upper() for pk in ai_picks]).replace({'FADE': 'UNDER'}) if ai_picks else pd.Series(dtype=str)
-        conf_series = pd.Series([str(pk.get('confidence', '')).upper() for pk in ai_picks]) if ai_picks else pd.Series(dtype=str)
-        print(f"  📊 Post-filter prop mix: {prop_dist}")
-        print("📊 Final pick distribution:")
-        print(f"   Prop types: {prop_dist}")
-        print(f"   Lean: {int((lean_series == 'OVER').sum())} OVER / {int((lean_series == 'UNDER').sum())} UNDER")
-        print(f"   Confidence: {int((conf_series == 'SMASH').sum())} SMASH / {int((conf_series == 'STRONG').sum())} STRONG / {int((conf_series == 'LEAN').sum())} LEAN")
-        print(f"   Stars: {sum(1 for pk in ai_picks if normalize_player_name(pk.get('player')) in star_top20_names)}")
-        print(f"   Returning: {sum(1 for pk in ai_picks if returning_player_map.get(normalize_player_name(pk.get('player')), False))}")
-        print(f"   Dropped: {len(dropped_summary)} — {', '.join(dropped_summary[:10]) if dropped_summary else 'none'}")
-
-    except json.JSONDecodeError as e:
-        print(f"  ❌ JSON parse failed: {e}")
-        print(f"  Raw: {raw[:500] if 'raw' in dir() else 'n/a'}")
-    except Exception as e:
-        print(f"  ❌ AI Picks failed: {e}")
-else:
-    if not GEMINI_API_KEY:
-        print("  ⚠️ No Gemini API key — skipping.")
-    elif len(games) == 0:
-        print("  ⚠️ No games tonight — skipping.")
-    elif len(skater_tonight) == 0:
-        print("  ⚠️ No skater data — skipping.")
+roster = ([{**r, 'player_type': 'skater'} for r in skater_tonight]
+          + [{**r, 'player_type': 'goalie'} for r in goalie_tonight])
+ranking_time = datetime.now(EASTERN)
+candidates = rank_market_candidates(
+    all_props, roster, skater_logs + goalie_logs, team_start_times,
+    ranking_time, CURRENT_SEASON, GAME_TYPE)
+archive('NHL', 'candidates-before-cap', runlog.run_id, {
+    'model_policy': NUMERIC_POLICY, 'captured_at': ranking_time.isoformat(),
+    'picks': candidates})
+selected = cap_ranked_candidates(candidates)
+# Recheck starts immediately before constructing the publication rows.
+eligible = eligible_market_picks(selected, all_props, roster, team_start_times, datetime.now(EASTERN))
+for pk in eligible:
+    pick_key = (normalize_player_name(pk['player']), pk['prop_type'], pk['lean'])
+    if pick_key in seen_pick_keys:
+        continue
+    seen_pick_keys.add(pick_key)
+    daily_picks.append({
+        **pk, 'SELECTION_POLICY': 'nhl-numeric-workload-gated-v2',
+        'GAME_DATE': TODAY, 'DATE': TODAY, 'SEASON_ID': CURRENT_SEASON,
+        'COMMENCE_TIME': team_start_times.get(pk['team'], ''),
+        'RUN_NUMBER': today_run_number,
+        'RUN_TIME': datetime.now(EASTERN).strftime('%Y-%m-%d %I:%M %p %Z'),
+        'rank': len(daily_picks)+1, 'matchup': pk['game'],
+        'reasoning': pk['rationale'], 'injury_context': 'Not modeled',
+        'DATA_SOURCE': 'numeric_market_research', 'source': 'numeric_market_research',
+        'CLV_OPEN_LINE': pk['line'], 'CLV_LATEST_LINE': pk['line'], 'CLV_DELTA': 0.0,
+        'CLV_LAST_UPDATE': datetime.now(EASTERN).strftime('%Y-%m-%d %I:%M %p %Z'),
+        'HIT': '', 'ACTUAL_STAT': '', 'RESULT': '',
+    })
+print(f'Numerical research: {len(candidates)} eligible positive-estimate sides; {len(daily_picks)} new selections.')
 
 # ═══════════════════════════════════════════════
 # 📤 STEP 9: UPLOAD TO GOOGLE SHEETS
@@ -2265,6 +1815,7 @@ safe_upload("Tonights_Goalies", goalie_tonight)
 safe_upload("Goalie_Game_Logs", goalie_logs)
 safe_upload("Goalie_Home_Away", goalie_splits)
 safe_upload("DK_Player_Props", all_props)
+safe_upload('Under_Research', [p for p in candidates if p.get('RECOMMENDATION_STATUS') == 'RESEARCH_ONLY'])
 safe_upload("All_Books_Props", df_all_books.to_dict('records') if not df_all_books.empty else [])
 if new_boxscore_cache_rows:
     append_upload("Boxscore_Cache", pd.DataFrame(new_boxscore_cache_rows))
@@ -2302,6 +1853,6 @@ print(f"  🧱 Goalies: {len(goalie_tonight)} with logs")
 print(f"  📊 Game log rows: {len(skater_logs) + len(goalie_logs)}")
 print(f"  🎲 Props: {len(all_props)}")
 print(f"  🏪 All Books Props: {len(df_all_books)} rows across {df_all_books['BOOK'].nunique() if not df_all_books.empty else 0} books")
-print(f"  🤖 AI Picks: {len(daily_picks)}")
+print(f"  Numerical research picks: {len(daily_picks)}")
 print(f"  📝 Google Sheet: {SHEET_ID}")
 print(f"{'='*50}")

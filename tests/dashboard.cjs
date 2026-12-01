@@ -59,7 +59,16 @@ async function refresh(){run('loadAllData()');await new Promise(resolve=>setImme
   assert.equal(run("rrAvg(rrScopeRows(st.gameLogs),'PTS')"),2);
   assert.equal(run("rrToi('20:30')"),20.5);
   assert.equal(run("rrCounts(st.gameLogs.slice(0,3),'PTS',2,'UNDER').pushes"),1);
-  assert.equal(run('rrShortlistRows().length'),2);
+  assert.equal(run('rrShortlistRows().length'),1,'unknown lower is not shortlisted');
+  assert.match(run('workloadResearchHTML()'),/research only/);
+  run(`Object.assign(st.tonight[0],{WORKLOAD_POLICY:'workload-stability-v2',WORKLOAD_STATUS:'STABLE',WORKLOAD_DATE:easternTodayISO(),WORKLOAD_CHECKED_AT:new Date().toISOString(),WORKLOAD_VALID_UNTIL:new Date(Date.now()+3600000).toISOString()})`);
+  assert.equal(run('rrShortlistRows().length'),2,'verified stable lower remains available');
+  run("st.tonight[0].WORKLOAD_BASELINE_SINCE='2026-11-15'");
+  assert.equal(run("workloadLogs(st.tonight[0].player_name,[{game_date:'2026-11-01'},{game_date:'2026-11-20'}]).length"),1,'ranking excludes old role games');
+  run("delete st.tonight[0].WORKLOAD_BASELINE_SINCE");
+  run(`st.tonight[0].WORKLOAD_VALID_UNTIL=new Date(Date.now()-1000).toISOString()`);
+  assert.equal(run('rrShortlistRows().length'),1,'expired verification fails closed');
+  run(`st.tonight[0].WORKLOAD_VALID_UNTIL=new Date(Date.now()+3600000).toISOString()`);
   run(`rrHandle('trayToggle',rrLegKey(rrShortlistRows()[0]),0,{});rrPersist()`);
   assert.equal(run('rrState().tray.length'),1);
   run('st.research=null;rrState()');

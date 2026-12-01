@@ -231,12 +231,97 @@ VM harness. Desktop/mobile browser visual verification remains a separate step.
 New selections require an exact player/market/line match with valid captured
 odds, a current roster identity and a verified future game start. The same gate
 runs before diversity caps and immediately before publication. Missing lines
-are never replaced by averages or another market's line. All new AI selections
-are labeled LEAN and carry `nhl-exact-market-pregame-v1`.
+are never replaced by averages or another market's line. All new selections
+are labeled LEAN.
 There is no required pick count, star quota, goalie quota or under quota.
 Historical market win-rate claims no longer steer the prompt.
 
-This is an eligibility fix, not a validated forecasting model. AI still proposes
-and orders eligible research picks; the separate historical-return shortlist is
-unchanged. H2H and role prediction weights are unchanged. No legacy picks or
+The engine now evaluates every supported quoted market without Gemini. The
+`nhl-market-prior-research-v1` baseline uses same-season, same-game-type history
+strictly before the slate date, excluding missing values and duplicate dates.
+Both reference prices are required. Twenty no-vig market-prior observations
+shrink the historical clear rate; at least five decisive games are required.
+Estimated return uses the captured side price and includes pushes as zero profit.
+Only positive estimated returns qualify. These are explicit initial research
+rules, not tuned thresholds or validated probabilities.
+
+Candidates sort by estimated return, sample count, then stable market identity.
+The existing maximums (three per market, ten total) apply afterward, with no
+minimum number of picks. `nhl-numeric-ranked-cap-v1` and numeric estimates are
+saved with selections and pre-cap audit artifacts. Missing Gemini credentials
+or AI outages cannot affect selection. The separate historical-return shortlist
+remains a descriptive research view, not this numerical ranking.
+
+H2H and role prediction weights are unchanged. Injury effects, line assignments,
+power-play roles and confirmed goalie starts are not modeled. No legacy picks or
 grades are rewritten. Offline regression: `python3 -m unittest discover -s tests -p 'test_market_eligibility.py'`.
+Run `python3 -m unittest discover -s tests -p 'test_numeric_ranking.py'` for
+numerical ordering, price/side symmetry, push handling, missing history, caps,
+date isolation, and the engine selection block without network or AI calls.
+
+### Lower workload protection (November 30)
+
+Numerical candidates now carry `WORKLOAD_STATUS` and a specific reason.
+Only stable-workload unders may pass the ranking caps. Changing or unknown
+unders remain `RESEARCH_ONLY` in `Under_Research` and candidate audit artifacts;
+they are not written as new Daily_Picks or included in publication receipts.
+The research tab is cleared when empty. Existing grades are not changed.
+
+The dashboard shows a collapsible list of withheld lower markets. Ranked picks,
+historical shortlist, market suggestions, and entry additions reject those
+lowers. Saved entries are rechecked against current workload evidence and
+labeled research-only when no longer eligible. No automatic flip to OVER occurs.
+
+`workload-stability-v2` compares the last three same-season, same-game-type
+pregame appearances with five to ten earlier games. A minutes difference of
+at least 2 minutes or 15% triggers review, as do team, line, power-play unit,
+starter-role changes, returning/restricted players, and new teammate absences.
+Missing assignments or measurements remain unknown, never inferred from points.
+These are conservative review rules, not validated prediction adjustments.
+
+Verified context contract: `LINEUP_VERIFIED`, `LINEUP_DATE`, timezone-aware
+`LINEUP_CHECKED_AT`, `LINEUP_SOURCE`, `TEAMMATE_CONTEXT_VERIFIED`, and
+`TEAMMATE_ABSENCES`. Skaters need explicit current and historical `LINE` and
+`PP_UNIT` (use NONE for a verified non-PP assignment); goalies need explicit
+current and historical `STARTER_STATUS`. Context expires after six hours.
+`nhl_roles.py` connects SportsDataIO's documented LinesBySeason, Players and
+StartingGoaltendersByDate endpoints. It needs a licensed, non-scrambled NHL
+subscription; no account was purchased or activated. Daily Faceoff blocked
+the automated access check and is not scraped or bypassed.
+
+To activate, add the GitHub Actions secret `SPORTSDATAIO_NHL_KEY` and repository
+variable `SPORTSDATAIO_NHL_LIVE=true` only after verifying that the plan includes
+those three feeds with real data. Never put the key in code, a Sheet or chat.
+Requests use an authentication header, fixed provider URLs and bounded timeouts;
+error logs exclude credentials. Missing keys, unconfirmed live access, failed
+requests or incomplete fields fail closed. BALLDONTLIE is not wired: its
+documented projected-lineup response does not supply the PP assignments needed
+by this policy. Provider documentation:
+https://sportsdata.io/developers/api-documentation/nhl
+https://sportsdata.io/developers/data-dictionary/nhl
+
+Skater roles are labeled DEPTH_CHART, not confirmed game lineups. The source
+does not expose a line update timestamp, so OBSERVED_AT means retrieval time,
+not source confirmation time. Goalies require explicit starter confirmation;
+depth-chart ordering is never used as proof. Missing PP coverage is unknown,
+not NONE. Only a complete two-unit PP list establishes a non-PP assignment.
+
+Each run retains pregame observations in `Role_History` for 90 days and
+publishes `Role_Feed_Status`, including activation and coverage warnings.
+Failed history reads do not overwrite saved records. Historical roles join
+only on player, team and game date. Today's assignments are never backfilled
+onto old games. NHL needs at least eight captured, comparable appearances to
+establish a baseline; adding a key does not instantly unlock every lower.
+
+A long-term absence no longer automatically blocks a player when the most
+recent eight or more consecutive games share today's role, PP unit and sourced
+teammate availability, and measured ice time is stable. The comparison stops
+at the first mismatch or missing record. New absences, returns, uncertainty
+or workload changes still block lowers. `WORKLOAD_BASELINE_SINCE` records this
+stretch (up to 13 games); engine and dashboard market rankings use it instead
+of mixing in older roles. Historical results, charts and H2H remain unchanged.
+
+Selection policy is `nhl-numeric-workload-gated-v2`; model probabilities retain
+their original research policy. Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py'`
+and `node --test tests/*.cjs`. Workload, adapter, ranking and UI tests cover
+changed/unknown/stable roles, stale proof, missing samples, teammates and no-flip behavior.

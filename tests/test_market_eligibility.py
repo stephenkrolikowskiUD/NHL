@@ -53,8 +53,9 @@ class MarketEligibilityTests(unittest.TestCase):
     def test_engine_gates_before_caps_and_does_not_fill_missing_lines(self):
         from pathlib import Path
         source = Path('NHLEngine5-4.py').read_text()
-        gate = source.index('ai_picks = eligible_market_picks(')
-        self.assertLess(gate, source.index('prop_type_counts = {}', gate))
+        gate = source.index('candidates = rank_market_candidates(')
+        self.assertLess(gate, source.index('selected = cap_ranked_candidates(', gate))
+        self.assertNotIn('client.models.generate_content(', source)
         self.assertNotIn('Filled null line', source)
         self.assertNotIn('Return EXACTLY 10', source)
         self.assertNotIn('otherwise use L5 average', source)

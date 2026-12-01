@@ -3,6 +3,7 @@ from datetime import date
 import math
 import re
 import unicodedata
+from workload_policy import assess, classify, flag
 
 
 def number(value):
@@ -142,6 +143,8 @@ def eligible_market_picks(picks, props, roster, starts, now):
         price = capture_pick_price(candidate, props, now.isoformat())
         if price.get('PRICE_STATUS') != 'CAPTURED':
             continue
+        if pick.get('MODEL_POLICY') and any(pick.get(k) != price.get(k) for k in ('PICK_BOOK', 'PICK_ODDS', 'PICK_LINE')):
+            continue  # Never attach an estimate to a different publication price.
         key = (normalized_name(candidate['player']), metric, number(pick.get('line')), side)
         if key in seen:
             continue
@@ -150,3 +153,118 @@ def eligible_market_picks(picks, props, roster, starts, now):
                        'SELECTION_POLICY': 'nhl-exact-market-pregame-v1',
                        'rank': len(result) + 1})
     return result
+
+
+NUMERIC_POLICY = 'nhl-market-prior-research-v1'
+
+
+def workload_context(logs, player, now, season, kind=2):
+    goalie = player.get('player_type') == 'goalie'
+    player_logs = [r for r in season_rows(logs, season, kind)
+                   if normalized_name(r.get('player_name')) == normalized_name(player.get('player_name'))]
+    history = [{'date': r.get('game_date'), 'minutes': toi_minutes(r.get('TOI')),
+                'team': r.get('team_abbr'), 'role': r.get('STARTER_STATUS') if goalie else r.get('LINE'),
+                'pp_unit': r.get('PP_UNIT'), 'absences': r.get('ROLE_ABSENCES'),
+                'context_verified': r.get('ROLE_CONTEXT_VERIFIED')} for r in player_logs]
+    context = {'team': player.get('team_abbr'), 'date': player.get('LINEUP_DATE'),
+               'checked_at': player.get('LINEUP_CHECKED_AT'), 'source': player.get('LINEUP_SOURCE'),
+               'verified': flag(player.get('LINEUP_VERIFIED')) and flag(player.get('TEAMMATE_CONTEXT_VERIFIED')),
+               'teammate_absences': player.get('TEAMMATE_ABSENCES'), 'returning': player.get('RETURNING'),
+               'restricted': player.get('MINUTES_RESTRICTED'), 'goalie': goalie,
+               'role': player.get('STARTER_STATUS') if goalie else player.get('LINE'),
+               'pp_unit': player.get('PP_UNIT'),
+               'require_teammate_history': player.get('ROLE_HISTORY_REQUIRED'),
+               'teammate_uncertain': player.get('TEAMMATE_UNCERTAIN'),
+               'valid_until': player.get('LINEUP_VALID_UNTIL')}
+    context['source_note'] = player.get('ROLE_FEED_NOTE')
+    return assess(history, context, now.date().isoformat(), now, 'NHL')
+
+
+def rank_market_candidates(props, roster, logs, starts, now, season, kind=2):
+    """Unvalidated, deterministic baseline. No AI, H2H or role bonuses.
+
+    Twenty no-vig market-prior observations temper historical clear rates.
+    Five decisive games and positive estimated return are availability gates,
+    not evidence of calibration. Pushes contribute zero estimated profit.
+    """
+    from collections import defaultdict
+    history = defaultdict(dict)
+    for row in season_rows(logs, season, kind):
+        day = str(row.get('game_date', ''))[:10]
+        try:
+            date.fromisoformat(day)
+        except ValueError:
+            continue
+        if day >= now.date().isoformat():
+            continue
+        key = normalized_name(row.get('player_name'))
+        history[key].setdefault(day, row)
+    output = []
+    workloads = {normalized_name(p.get('player_name')): workload_context(logs, p, now, season, kind)
+                 for p in roster}
+    for prop in props:
+        line = number(prop.get('DK_LINE'))
+        over, under = number(prop.get('OVER_ODDS')), number(prop.get('UNDER_ODDS'))
+        if line is None or over is None or under is None or min(abs(over), abs(under)) < 100:
+            continue
+        # The engine supplies today's fetched quotes; reject older/undated rows.
+        if str(prop.get('LAST_UPDATED', ''))[:10] != now.date().isoformat():
+            continue
+        implied = lambda o: abs(o)/(abs(o)+100) if o < 0 else 100/(o+100)
+        prior = implied(over)/(implied(over)+implied(under))
+        metric = str(prop.get('METRIC', '')).upper()
+        workload = workloads.get(normalized_name(prop.get('PLAYER_NAME')), {})
+        since = workload.get('WORKLOAD_BASELINE_SINCE') if workload.get('WORKLOAD_STATUS') == 'STABLE' else ''
+        values = [number(r.get(metric)) for r in history[normalized_name(prop.get('PLAYER_NAME'))].values()
+                  if not since or str(r.get('game_date', ''))[:10] >= since]
+        values = [v for v in values if v is not None]
+        wins, losses = sum(v > line for v in values), sum(v < line for v in values)
+        n = wins + losses
+        if n < 5:
+            continue
+        probability = (wins + 20 * prior)/(n + 20)
+        for side, p in [('OVER', probability), ('UNDER', 1-probability)]:
+            candidate = {'player': prop.get('PLAYER_NAME'), 'prop_type': metric,
+                         'line': line, 'lean': side}
+            eligible = eligible_market_picks([candidate], [prop], roster, starts, now)
+            if not eligible:
+                continue
+            row = eligible[0]
+            odds = row['PICK_ODDS']
+            payout = odds/100 if odds > 0 else 100/abs(odds)
+            ev = 100 * (n/len(values)) * (p*payout-(1-p))
+            if ev <= 0:
+                continue
+            row.update(MODEL_POLICY=NUMERIC_POLICY, MODEL_PROBABILITY=p,
+                       MODEL_EV_PCT=ev, MODEL_GAMES=n,
+                       MODEL_PUSH_PROBABILITY=1-n/len(values),
+                       SELECTION_POLICY='nhl-numeric-workload-gated-v2',
+                       rationale='Market-adjusted historical estimate; unvalidated research, not a proven edge.')
+            output.append(classify(row, workloads.get(normalized_name(row['player']), {
+                'WORKLOAD_STATUS': 'UNKNOWN', 'WORKLOAD_REASON': 'Workload evidence unavailable'})))
+    output.sort(key=lambda r: (-r['MODEL_EV_PCT'], -r['MODEL_GAMES'],
+                              normalized_name(r['player']), r['prop_type'], r['line'], r['lean'],
+                              r['PICK_BOOK']))
+    unique, seen = [], set()
+    for row in output:
+        key = (normalized_name(row['player']), row['prop_type'], row['lean'])
+        if key not in seen:
+            unique.append({**row, 'rank': len(unique)+1})
+            seen.add(key)
+    return unique
+
+
+def cap_ranked_candidates(candidates):
+    """Existing maximums, applied after numerical ranking, never quotas."""
+    counts, selected = {}, []
+    for row in sorted(candidates, key=lambda r: r['rank']):
+        if row.get('lean') == 'UNDER' and (row.get('WORKLOAD_STATUS') != 'STABLE' or row.get('RECOMMENDATION_STATUS') == 'RESEARCH_ONLY'):
+            continue
+        metric = row['prop_type']
+        if counts.get(metric, 0) >= 3:
+            continue
+        counts[metric] = counts.get(metric, 0)+1
+        selected.append({**row, 'rank': len(selected)+1})
+        if len(selected) == 10:
+            break
+    return selected

@@ -246,8 +246,9 @@ function streakToDash(name){
 function playerLink(name,label=""){const n=cleanName(label||name||"");return `<span class="player-link" onclick="event.stopPropagation();streakToDash('${esc(name)}')">${esc(n)}</span>`}
 
 // ═══ +EV ENGINE ═══
-function getHitRate(name,metric,line,isG){
-  const logs=rrScopeRows(getPlayerLogs(name,isG),Number(rrRoster(name,isG).GAME_TYPE)===3?"playoffs":"current");
+function getHitRate(name,metric,line,isG,useWorkload=false){
+  let logs=rrScopeRows(getPlayerLogs(name,isG),Number(rrRoster(name,isG).GAME_TYPE)===3?"playoffs":"current");
+  if(useWorkload)logs=workloadLogs(name,logs,isG);
   if(logs.length<3)return null;const ln=parseFloat(line);if(isNaN(ln))return null;
   const combo=COMBO_STATS[metric];
   let over=0,under=0,push=0;
@@ -267,6 +268,34 @@ function getHitRate(name,metric,line,isG){
 }
 function isGoalieProp(m){return["SV","GA","SV_PCT","G_SO","G_W"].includes(m)||(m||"").startsWith("G_")}
 function propToLogCol(m){const map={G_SV:"SV",G_GA:"GA",G_SO:"SO",G_W:"W"};return map[m]||m}
+function workloadRow(name,isG=false){
+  return (isG?(st.gTonight||[]):(st.tonight||[])).find(r=>normalizePlayerName(r.PLAYER_NAME||r.player_name)===normalizePlayerName(name))||{};
+}
+function workloadLogs(name,logs,isG=false){
+  const row=workloadRow(name,isG),since=String(row.WORKLOAD_BASELINE_SINCE||'');
+  return row.WORKLOAD_POLICY==='workload-stability-v2'&&row.WORKLOAD_STATUS==='STABLE'&&/^\d{4}-\d{2}-\d{2}$/.test(since)
+    ?logs.filter(g=>String(g.GAME_DATE||g.game_date||'').slice(0,10)>=since):logs;
+}
+function workloadAllowsSide(name,side,isG=false){
+  if(!['UNDER','FADE'].includes(String(side).toUpperCase()))return true;
+  const row=workloadRow(name,isG),stamp=Date.parse(row.WORKLOAD_CHECKED_AT),age=Date.now()-stamp;
+  const day=typeof activeSlateDate==='function'?activeSlateDate():easternTodayISO();
+  return row.WORKLOAD_POLICY==='workload-stability-v2'&&row.WORKLOAD_STATUS==='STABLE'&&row.WORKLOAD_DATE===day&&Number.isFinite(age)&&age>=0&&age<=6*3600000&&Date.parse(row.WORKLOAD_VALID_UNTIL)>Date.now();
+}
+function workloadResearchHTML(){
+  const rows=(st.props||[]).filter(p=>{
+    const isG=['SV','GA','G_W','G_SV','G_GA'].includes(p.METRIC),row=workloadRow(p.PLAYER_NAME,isG);
+    const day=typeof activeSlateDate==='function'?activeSlateDate():easternTodayISO();
+    return (row.SLATE_DATE===day||String(row.LAST_UPDATED||'').slice(0,10)===day)&&
+      !workloadAllowsSide(p.PLAYER_NAME,'UNDER',isG)&&p.DK_LINE!==null&&p.DK_LINE!==undefined&&String(p.DK_LINE).trim()!==''&&Number.isFinite(Number(p.DK_LINE));
+  });
+  if(!rows.length)return '';
+  return '<details class="card" style="margin:12px 16px;padding:16px;overflow-wrap:anywhere"><summary>Lowers: research only ('+rows.length+' markets)</summary><p>Changing or unverified workload. These markets are excluded from ranked recommendations and entry suggestions, not flipped to overs.</p>'+rows.slice(0,40).map(p=>{
+    const row=workloadRow(p.PLAYER_NAME,['SV','GA','G_W','G_SV','G_GA'].includes(p.METRIC));
+    const reason=row.WORKLOAD_STATUS==='STABLE'?'Workload verification is expired or not valid for this slate':row.WORKLOAD_REASON||'Current workload evidence unavailable';
+    return '<p><strong>'+esc(p.PLAYER_NAME)+' · UNDER '+esc(p.DK_LINE)+' '+esc(p.METRIC)+'</strong><br>'+esc(reason)+'</p>';
+  }).join('')+(rows.length>40?'<p>Showing the first 40 markets. All affected lowers remain research-only.</p>':'')+'</details>';
+}
 function getBestBets(){
   return getMemo("bestBets",()=>{if(!st.props.length)return[];const bets=[];
   for(const p of st.props){const name=p.PLAYER_NAME;if(!name)continue;const metric=p.METRIC;const line=parseFloat(p.DK_LINE);if(isNaN(line))continue;
@@ -274,7 +303,7 @@ function getBestBets(){
     const overO=parseInt(p.OVER_ODDS),underO=parseInt(p.UNDER_ODDS);if(isNaN(overO)&&isNaN(underO))continue;
     const logCol=propToLogCol(metric);const isG=isGoalieProp(metric);
     if(!rrIsCurrent(rrRoster(name,isG))||String(p.LAST_UPDATED||"").slice(0,10)!==easternTodayISO())continue;
-    const hr=getHitRate(name,logCol,line,isG);if(!hr||hr.total<3||!hr.nonPush)continue;
+    const hr=getHitRate(name,logCol,line,isG,true);if(!hr||hr.total<3||!hr.nonPush)continue;
     const oIP=impliedProb(overO),uIP=impliedProb(underO);let oE=null,uE=null;
     if(oIP!==null)oE=hr.overRate-oIP;if(uIP!==null)uE=hr.underRate-uIP;
     let lean,edge,odds,ip,hitRate;
@@ -282,8 +311,9 @@ function getBestBets(){
     else if(oE!==null){lean="OVER";edge=oE;odds=overO;ip=oIP;hitRate=hr.overRate}else{lean="UNDER";edge=uE;odds=underO;ip=uIP;hitRate=hr.underRate}
     if(edge===null)continue;
     const pT=getTonightPlayerRow(name,false)||getTonightPlayerRow(name,true)||{};const flags=getSampleFlags(name,isG);
+    if(!workloadAllowsSide(name,lean,isG))continue;
     bets.push({name,metric,line,lean,edge,odds,impliedProb:ip,hitRate,hits:lean==="OVER"?hr.over:hr.under,total:hr.nonPush,team:pT.team_abbr||"",opp:pT.opp_abbr_tonight||"",goalie:pT.opp_goalie_name||"",goalieStatus:pT.opp_goalie_status||"",starterStatus:pT.starter_status||"",moneyline:pT.MONEYLINE||"",gameTotal:pT.GAME_TOTAL||"",impliedTotal:pT.IMPLIED_TOTAL||"",dkLine:p.DK_LINE,overOdds:p.OVER_ODDS,underOdds:p.UNDER_ODDS,prop:p,isG,teamSlot:`${pT.team_abbr||""}${isG?":G":":S"}`,returning:flags.returning,limitedSample:flags.limited});
-  }bets.sort((a,b)=>(a.returning===b.returning?b.edge-a.edge:(a.returning?1:-1)));return bets;});
+  }bets.sort((a,b)=>(a.returning===b.returning?b.edge-a.edge:(a.returning?1:-1)));return bets;}).filter(b=>workloadAllowsSide(b.name,b.lean,b.isG));
 }
 
 // ═══ SMART SLIPS ═══
@@ -833,7 +863,7 @@ function render(){
     }else if(st.picksView==="picks"){
       const latestDate=getLatestPickDate();
       const latestRun=getLatestPickRun();
-    const todayPicks=st.picks.filter(p=>normalizeDate(p.DATE||p.date)===latestDate&&toNum(p.RUN_NUMBER||p.run_number||0)===latestRun);
+    const todayPicks=st.picks.filter(p=>normalizeDate(p.DATE||p.date)===latestDate&&toNum(p.RUN_NUMBER||p.run_number||0)===latestRun&&workloadAllowsSide(p.player,p.lean,['SV','GA','G_W'].includes(p.prop_type)));
       const pickGuard=st.pickGuard;
       if(!todayPicks.length)picksHTML=picksIntro+renderPickGuard(pickGuard)+`<div class="no-data" style="padding:40px;text-align:center">No AI picks today.</div>`;
       else{const smash=todayPicks.filter(p=>normalizeConfidence(p.confidence)==="SMASH").length;const hits=todayPicks.filter(p=>{const h=(p.HIT||"").toString().toUpperCase();return h==="YES"||h==="TRUE"}).length;const miss=todayPicks.filter(p=>{const h=(p.HIT||"").toString().toUpperCase();return h==="NO"||h==="FALSE"}).length;const tracked=hits+miss;
@@ -966,7 +996,7 @@ function render(){
   ${renderDailySlate()}
   <div class="page ${activeTab==="dashboard"?"active":""}">${activeTab==="dashboard"?rrDashboard():""}</div>
   <div class="page ${activeTab==="gamelog"?"active":""}">${logHTML}</div>
-  <div class="page ${activeTab==="picks"?"active":""}">${picksHTML}</div>
+  <div class="page ${activeTab==="picks"?"active":""}">${workloadResearchHTML()}${picksHTML}</div>
   <div class="page ${activeTab==="stats"?"active":""}">${activeTab==="stats"?rrPerformanceView():""}</div>
   <div class="page ${activeTab==="entry"?"active":""}">${activeTab==="entry"?rrBuilder():""}</div>
   <div class="page ${activeTab==="lookup"?"active":""}">${activeTab==="lookup"?rrLookup():""}</div>

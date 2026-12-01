@@ -8,12 +8,18 @@ on:
     - cron: "30 22 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: nhl-engine-sheet-writer
+  cancel-in-progress: false
+
 jobs:
   run-nhl-engine:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       NHL_AUDIT_DIR: nhl_accuracy_snapshots
+      SPORTSDATAIO_NHL_KEY: ${{ secrets.SPORTSDATAIO_NHL_KEY }}
+      SPORTSDATAIO_NHL_LIVE: ${{ vars.SPORTSDATAIO_NHL_LIVE }}
       ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
