@@ -80,6 +80,10 @@ def player_stats(pick, game, boxscore, ids):
     if len(people) != 1:
         return None
     p = people[0]
+    # NHL lists dressed backup goalies with 00:00; listing is not participation.
+    toi = re.fullmatch(r'(\d+):(\d{2})', str(p.get('toi') or '').strip())
+    if not toi or int(toi.group(2)) >= 60 or int(toi.group(1)) * 60 + int(toi.group(2)) <= 0:
+        return None
     mapped = {'G':'goals','A':'assists','PTS':'points','SOG':'sog','BLK':'blockedShots',
               'HITS':'hits','PIM':'pim','SV':'saves','GA':'goalsAgainst','SA':'shotsAgainst','SV_PCT':'savePctg'}
     stats = {metric: number(p.get(field)) for metric, field in mapped.items()}
