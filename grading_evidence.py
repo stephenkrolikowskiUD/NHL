@@ -97,3 +97,93 @@ def player_stats(pick, game, boxscore, ids):
     decision = str(p.get('decision') or '').upper()
     stats['W'] = (1.0 if decision.startswith('W') else 0.0) if decision in ('W','L','O','OT','WIN','LOSS') else None
     return stats
+
+
+def _matched_side(pick, game, boxscore, ids):
+    """Find a unique player and team in a verified final game; absence stays unknown."""
+    options = ids.get(name_key(pick.get('player')), set())
+    if len(options) != 1 or not isinstance(boxscore, dict):
+        return None
+    if str(boxscore.get('id') or '') != str(game.get('id') or '') or str(boxscore.get('gameState') or '').upper() not in ('OFF', 'FINAL'):
+        return None
+    if instant(boxscore.get('startTimeUTC')) != instant(game.get('startTimeUTC')) or instant(game.get('startTimeUTC')) is None:
+        return None
+    team = str(pick.get('team') or '').strip().upper()
+    sides = [side for side in ('homeTeam', 'awayTeam') if str((boxscore.get(side) or {}).get('abbrev') or '').upper() == team]
+    if len(sides) != 1:
+        return None
+    groups = (boxscore.get('playerByGameStats') or {}).get(sides[0])
+    if not isinstance(groups, dict) or any(not isinstance(groups.get(k), list) for k in ('forwards','defense','goalies')):
+        return None
+    people = [p for group in ('forwards','defense','goalies') for p in groups[group] if isinstance(p, dict) and str(p.get('playerId') or '') in options]
+    if len(people) > 1:
+        return None
+    return next(iter(options)), team, people[0] if people else None
+
+
+def confirmed_dnp(pick, game, boxscore, ids, evidence=()):
+    """Explicitly reviewed nonparticipation or a named dressed player at 00:00.
+
+    No roster/box-score omission is sufficient by itself. Reviewed entries are
+    keyed by native player ID, game, team and cited league/team evidence.
+    """
+    matched = _matched_side(pick, game, boxscore, ids)
+    if matched is None:
+        return False
+    pid, team, person = matched
+    if person is not None:
+        toi = re.fullmatch(r'(\d+):(\d{2})', str(person.get('toi') or '').strip())
+        if not toi or int(toi.group(2)) >= 60:
+            return False
+        return int(toi.group(1)) == 0 and int(toi.group(2)) == 0
+    verified = [e for e in evidence if isinstance(e, dict)
+                and str(e.get('game_id') or '') == str(game['id'])
+                and str(e.get('player_id') or '') == pid
+                and str(e.get('team') or '').upper() == team
+                and e.get('status') == 'confirmed_not_played'
+                and isinstance(e.get('source'), str)
+                and (e['source'].startswith('https://www.nhl.com/') or e['source'].startswith('https://frontend.d3.nhle.com/utah/'))]
+    return len(verified) == 1
+
+
+def power_play_points(pick, game, boxscore, ids, landing):
+    """Count a participating player's PP goals/assists from a complete NHL final summary."""
+    matched = _matched_side(pick, game, boxscore, ids)
+    if matched is None or matched[2] is None or player_stats(pick, game, boxscore, ids) is None:
+        return None
+    pid, team, person = matched
+    if not isinstance(landing, dict) or str(landing.get('id') or '') != str(game['id']) or str(landing.get('gameState') or '').upper() not in ('OFF','FINAL') or instant(landing.get('startTimeUTC')) != instant(game.get('startTimeUTC')):
+        return None
+    sides = ('homeTeam','awayTeam')
+    if any((landing.get(s) or {}).get('abbrev') != (boxscore.get(s) or {}).get('abbrev') for s in sides):
+        return None
+    scores = {str(landing[s]['abbrev']): number(landing[s].get('score')) for s in sides}
+    if any(v is None or v < 0 or int(v) != v for v in scores.values()) or len(scores) != 2:
+        return None
+    periods = (landing.get('summary') or {}).get('scoring')
+    if not isinstance(periods, list) or not periods:
+        return None
+    observed = {k: 0 for k in scores}; events = set(); goals = assists = pp = 0
+    for period in periods:
+        if not isinstance(period, dict) or not isinstance(period.get('goals'), list):
+            return None
+        if (period.get('periodDescriptor') or {}).get('periodType') == 'SO':
+            return None  # Shootout score accounting is not inferred.
+        for goal in period['goals']:
+            if not isinstance(goal, dict) or not isinstance(goal.get('assists'), list):
+                return None
+            event = str(goal.get('eventId') or '')
+            club = (goal.get('teamAbbrev') or {}).get('default')
+            strength = str(goal.get('strength') or '').lower()
+            scorer = str(goal.get('playerId') or '')
+            assist_ids = [str(a.get('playerId') or '') for a in goal['assists'] if isinstance(a, dict)]
+            if not event.isdigit() or event in events or club not in observed or strength not in ('ev','pp','sh') or not scorer.isdigit() or len(assist_ids) != len(goal['assists']) or any(not a.isdigit() for a in assist_ids) or len(set([scorer]+assist_ids)) != 1+len(assist_ids):
+                return None
+            events.add(event); observed[club] += 1
+            if club == team:
+                goals += scorer == pid
+                assists += pid in assist_ids
+                pp += strength == 'pp' and (scorer == pid or pid in assist_ids)
+    if observed != scores or number(person.get('goals')) != goals or number(person.get('assists')) != assists:
+        return None
+    return float(pp)

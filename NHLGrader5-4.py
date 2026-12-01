@@ -15,7 +15,8 @@ from google.oauth2.service_account import Credentials
 from run_logger import RunLogger
 from publication_ledger import annotate
 from nhl_research import settled_units
-from grading_evidence import identities, resolve_game, player_stats
+from grading_evidence import identities, resolve_game, player_stats, confirmed_dnp, power_play_points
+from pathlib import Path
 
 def get_gspread_client():
     scopes = [
@@ -633,6 +634,14 @@ for tab in ('Skater_Game_Logs', 'Goalie_Game_Logs', 'Tonights_Skaters', 'Tonight
 identity_ids = identities(identity_rows)
 score_cache = {}
 box_cache = {}
+landing_cache = {}
+try:
+    dnp_evidence = json.loads(Path(__file__).with_name('confirmed_dnp_evidence.json').read_text())
+    if not isinstance(dnp_evidence, list):
+        raise ValueError('Expected reviewed evidence list')
+except (OSError, ValueError) as exc:
+    print(f"   ⚠️ Reviewed DNP evidence unavailable: {exc}")
+    dnp_evidence = []
 
 def official_stats(pick):
     date = str(pick.get('GAME_DATE') or pick.get('DATE') or '').strip()
@@ -659,7 +668,21 @@ def official_stats(pick):
         except Exception as exc:
             print(f"   ⚠️ Box score unavailable for {gid}: {exc}")
             box_cache[gid] = None
-    return player_stats(pick, game, box_cache[gid], identity_ids)
+    box = box_cache[gid]
+    if confirmed_dnp(pick, game, box, identity_ids, dnp_evidence):
+        return {'_confirmed_dnp': True}
+    stats = player_stats(pick, game, box, identity_ids)
+    if stats is not None and str(pick.get('prop_type') or '').strip().upper() == 'PPP' and stats.get('PPP') is None:
+        if gid not in landing_cache:
+            try:
+                response = requests.get(f"{NHL_API}/gamecenter/{gid}/landing", timeout=15)
+                response.raise_for_status()
+                landing_cache[gid] = response.json()
+            except Exception as exc:
+                print(f"   ⚠️ Scoring summary unavailable for {gid}: {exc}")
+                landing_cache[gid] = None
+        stats['PPP'] = power_play_points(pick, game, box, identity_ids, landing_cache[gid])
+    return stats
 
 # --- 5. GRADE EACH PICK ---
 print("\n" + "=" * 60)
@@ -718,6 +741,14 @@ for idx, pick in ungraded.iterrows():
                     updates.append({'range': f'{col_letter(col)}{sheet_row}', 'value': ''})
         not_found += 1
         print(f"   ⏳ {player} ({date}) — identity/game/participation unavailable; left pending")
+        continue
+
+    if box.get('_confirmed_dnp'):
+        for col in (actual_col, hit_col, result_col):
+            if col is not None:
+                updates.append({'range': f'{col_letter(col)}{sheet_row}', 'value': 'DNP'})
+        dnp += 1
+        print(f"   ⬜ {player} ({date}) — confirmed nonparticipant")
         continue
 
     actual = box.get(prop_type)

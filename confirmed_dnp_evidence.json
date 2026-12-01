@@ -1,0 +1,5 @@
+[
+  {"game_id":"2026020296","player_id":"8483431","team":"UTA","status":"confirmed_not_played","source":"https://frontend.d3.nhle.com/utah/news/utah-vs-vegas-live-blog-11-11-26","note":"Team game recap explicitly says Cooley was out."},
+  {"game_id":"2026020334","player_id":"8479542","team":"TBL","status":"confirmed_not_played","source":"https://www.nhl.com/news/nhl-status-report-news-and-notes-november-19-2026","note":"NHL reports Hagel missed the Washington game."},
+  {"game_id":"2026020435","player_id":"8479410","team":"UTA","status":"confirmed_not_played","source":"https://www.nhl.com/news/nhl-status-report-news-and-notes-november-30-2026","note":"NHL reports injured reserve before the Montreal game; player absent from final box score."}
+]
