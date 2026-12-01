@@ -34,6 +34,8 @@ def retain(existing, incoming, now):
     cutoff = (now.date()-timedelta(days=90)).isoformat()
     horizon = (now.date()+timedelta(days=7)).isoformat()
     for row in existing + incoming:
+        if str(row.get('MODE', row.get('mode', ''))).upper() == 'OBSERVATION_ONLY':
+            continue
         day = str(row.get('ROLE_DATE', ''))
         stamp, start = instant(row.get('OBSERVED_AT')), instant(row.get('GAME_START'))
         actual = row.get('EVIDENCE_KIND') == 'FINAL_LINEUP'
@@ -55,6 +57,8 @@ def attach(roster, logs, records, day, sport):
     """Match exact normalized name + team + date; ambiguity fails closed."""
     grouped = {}
     for row in records:
+        if str(row.get('MODE', row.get('mode', ''))).upper() == 'OBSERVATION_ONLY':
+            continue
         key = (str(row.get('ROLE_DATE')), row.get('TEAM'), norm(row.get('PLAYER_NAME')))
         grouped.setdefault(key, []).append(row)
     def identity(row, current=False):

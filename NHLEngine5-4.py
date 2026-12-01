@@ -615,6 +615,12 @@ if not games:
     safe_upload("Slate_Status", [{"SLATE_DATE": TODAY, "GAME_COUNT": 0,
         "LAST_UPDATED": datetime.now(EASTERN).isoformat(), "STATUS": "NO_GAMES"}])
     print("No games today; published empty-slate status and skipped odds and AI requests.")
+    try:
+        from nhl_free_roles import run_observer
+        from accuracy_archive import archive
+        run_observer(TODAY, datetime.now(EASTERN), [], [], wb, runlog.run_id, archive)
+    except Exception as error:
+        print('Free role observer warning: ' + type(error).__name__)
     sys.exit(0)
 
 # The schedule is authoritative for regular season versus playoff games.
@@ -1843,6 +1849,13 @@ except Exception as error:
     safe_upload('Slate_Status', [{'SLATE_DATE': TODAY, 'STATUS': 'FAILED',
         'RUN_ID': runlog.run_id, 'LAST_UPDATED': datetime.now(EASTERN).isoformat()}])
     raise
+# Isolated after publication: free reports cannot enter today's recommendation path.
+try:
+    from nhl_free_roles import run_observer
+    run_observer(TODAY, datetime.now(EASTERN), schedule_rows,
+                 all_skaters + all_goalies, wb, runlog.run_id, archive)
+except Exception as error:
+    print('Free role observer warning: ' + type(error).__name__)
 print(f"🏒 NHL ENGINE v1.2 — RUN COMPLETE")
 print(f"{'='*50}")
 print(f"  📅 Date: {TODAY}")

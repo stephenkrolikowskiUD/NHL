@@ -325,3 +325,66 @@ Selection policy is `nhl-numeric-workload-gated-v2`; model probabilities retain
 their original research policy. Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py'`
 and `node --test tests/*.cjs`. Workload, adapter, ranking and UI tests cover
 changed/unknown/stable roles, stale proof, missing samples, teammates and no-flip behavior.
+
+## Free NHL Role Observations (December 1)
+
+`nhl_free_roles.py` reads NHL.com's official
+[game preview index](https://www.nhl.com/news/topic/game-previews/) and dated
+matchup reports. It needs no subscription or API key. This is **observation
+only**, not an alternative source of recommendation eligibility yet.
+
+The engine runs the observer after pick publication, using the already-loaded
+schedule and roster. It creates three separate Sheet tabs:
+
+- `Free_Role_Status`: capture time, team coverage, identity matches, PP coverage and errors.
+- `Free_Role_Coverage`: one row per team/report, with missing, stale, conflicting or late coverage identified.
+- `Free_Role_Observations`: reported player names, exact roster matches, projected lines/pairs, scratches, injuries and suspensions.
+
+Each run also saves `free-role-observations.json.gz` in the existing 90-day
+Actions audit artifact. The Sheet tabs are current snapshots, not the retained
+history; the per-run artifacts preserve observations for later comparison.
+No full article text is saved, only structured observations, source URLs,
+source publication/modification times, retrieval times and a content hash.
+An off day or failed fetch clears obsolete current observations rather than
+showing yesterday's rows as new. Archive/Sheet failures are logged separately
+and cannot abort or change the production pick path.
+
+Important boundaries:
+
+- No observations are passed to `attach`, `Role_History`, workload assessment,
+  ranking, entries, grading or publication receipts. The role-history loader
+  also rejects `MODE=OBSERVATION_ONLY` rows if accidentally misrouted.
+- Projected lines remain projected. Goalie listing order never confirms a
+  starter. Being listed as injured does not establish a confirmed OUT status.
+- PP units are extracted only from explicit unit headings and five-player
+  lists. Missing units stay blank, not NONE; incomplete/conflicting coverage
+  is flagged. Status-report prose is not used to invent roles or PP units.
+- Names match exactly after case/accent/punctuation normalization within the
+  scheduled team. Unknown and ambiguous names stay unresolved; no fuzzy
+  matching or inferred IDs. Repeated names/sections are flagged.
+- Report URL date and the two team sections must match one scheduled game.
+  Source timestamps must not be in the future. Missing or older-than-36-hour
+  timestamps are labeled stale. Collection after start is marked late, not
+  backfilled as pregame evidence.
+- Requests are limited to the official host, at most 16 dated reports plus
+  the index, with timeouts and a 90-second request-start budget. Redirects,
+  blocked pages and changed formats are reported, never bypassed.
+
+Run a **read-only** check without Google credentials or engine/odds requests:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 nhl_free_roles.py --date 2026-12-01 --output /tmp/nhl-free-role-observations.json
+```
+
+The December 1 smoke check covered all 18 teams across 9 games: 455 listed
+observations, 442 exact roster matches, 13 unresolved/conflicting records,
+and zero explicitly reported PP assignments. These are extraction/coverage
+counts, not verified lineup accuracy or evidence of a betting edge.
+
+Review the source links, unresolved identities, projected roles, timing and
+missing PP data across several slates before any proposed promotion. Compare
+later ice-time records only as workload evidence, not proof that a projected
+line was confirmed. There is **no automatic promotion switch**. Enabling the
+free feed for recommendations requires a separate reviewed code change.
+The paid connector remains optional/inactive; its `Role_Feed_Status` is
+separate from these new free-feed tabs.
