@@ -393,6 +393,13 @@ def run_observer(day, now, schedule, roster, book, run_id, archiver, get=None):
     try:
         result = collect(day, now, schedule, roster, get)
         try:
+            from nhl_role_verification import save_observations
+            save_observations(book, result, run_id, instant(result['observed_at']))
+            result['summary']['HISTORY_STATUS'] = 'SAVED'
+        except Exception as exc:
+            result['summary']['HISTORY_STATUS'] = 'FAILED: '+type(exc).__name__
+            print('Free role history warning: '+type(exc).__name__)
+        try:
             archiver('NHL', 'free-role-observations', run_id, result)
         except Exception as exc:
             print('Free role archive warning: '+type(exc).__name__)

@@ -6,6 +6,10 @@ on:
     - cron: "0 10 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: nhl-grader-sheet-writer
+  cancel-in-progress: false
+
 jobs:
   run-nhl-grader:
     runs-on: ubuntu-latest
@@ -28,3 +32,7 @@ jobs:
 
       - name: Run NHL grader
         run: python NHLGrader5-4.py
+
+      - name: Build observation-only role verification report
+        if: ${{ !cancelled() }}
+        run: python nhl_role_verification.py

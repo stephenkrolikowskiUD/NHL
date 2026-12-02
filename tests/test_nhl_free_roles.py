@@ -249,7 +249,9 @@ class FreeRoleTests(unittest.TestCase):
         result = run_observer(DAY, NOW, [], [], book, 'test-run', archiver)
         self.assertEqual(result['mode'], MODE)
         self.assertEqual(archiver.call_args.args[:3], ('NHL', 'free-role-observations', 'test-run'))
-        book.worksheet.assert_called_once_with('Free_Role_Observations')
+        self.assertEqual([c.args[0] for c in book.worksheet.call_args_list],
+                         ['Free_Role_History', 'Free_Role_Observations'])
+        self.assertTrue(result['summary']['HISTORY_STATUS'].startswith('FAILED'))
 
     def test_only_dedicated_tabs_written_and_empty_snapshot_clears_old_rows(self):
         class Sheet:

@@ -399,3 +399,49 @@ flags remain false. Identity resolution does not confirm the reported role.
 New numerical selections write `CONSENSUS_COUNT=1`, `CONSENSUS_RUNS=1` and a
 blank `CONSENSUS_TAG`: one deterministic selection pass, not multi-model
 agreement. Existing historical selections are not backfilled or re-ranked.
+
+### Daily free-role verification (observation only)
+
+After the next engine run, `Free_Role_History` and
+`Free_Role_Coverage_History` retain per-run observations for up to 90 days.
+Late captures and missing-report coverage remain visible; they cannot replace
+an earlier pregame snapshot. `Free_Role_Status.HISTORY_STATUS` reports whether
+retention succeeded. A failed history read never triggers a replacement write.
+This starts collecting on deployment: old overwritten snapshots are not
+reconstructed or silently imported from the current tab.
+
+The scheduled **NHL Grader** workflow also runs `nhl_role_verification.py`,
+even if the grading step fails. It writes only these additional tabs:
+
+- `Free_Role_Verification_Daily`: seven Eastern slate dates of coverage,
+  earliest captured run's pregame availability, unique identities, exclusions,
+  participation observations and unresolved actuals. No history means unknown,
+  not a successful zero-game slate.
+- `Free_Role_Verification`: earliest eligible pregame observation per
+  game/team/player, source and content hash, official final-box-score ice time,
+  and discrepancies such as an injury-listed player actually playing.
+- `Free_Role_Verification_Status`: build timestamp and READY, WAITING_FOR_HISTORY
+  or FAILED. READY means the report was built, not that the feed was validated.
+
+The verifier queries at most 64 games per run with a 120-second request-start
+budget. Failures, live games, missing players and incomplete box scores remain
+explicitly unavailable; absence is never inferred to be DNP. Zero ice time is
+reported separately. Duplicate capture identities fail closed. Reruns rebuild
+the seven-day report without multiplying player samples; all original runs stay
+in retained history. Source freshness and pregame timing are checked separately
+from identity resolution. More detailed evidence remains in the engine's
+existing 90-day audit artifacts.
+
+**Limits:** source extraction still needs human review against the linked
+report; matched IDs are not a source-accuracy score. Minutes measure workload,
+not exact linemates, power-play units or goalie starter confirmation. These
+checks are explicitly NOT_MEASURED, and ranking changes are NOT_SIMULATED.
+No automatic promotion, ranking changes, grade changes, lower approvals or
+production `Role_History` writes are performed. All output recommendation flags
+remain false. A shadow-ranking experiment requires a separately specified
+policy and frozen pregame prices/inputs; this report does not claim one exists.
+
+After pushing: run the **NHL engine** once to begin retention, then run the
+**NHL Grader** workflow to build the report (or let its morning schedule run).
+Before games finish, actual workload will correctly remain pending/unavailable.
+No additional secrets or subscriptions are required.
