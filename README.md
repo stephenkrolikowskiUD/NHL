@@ -471,3 +471,56 @@ and reads back the correction. HIT, RESULT, prices and publication evidence
 are never edited by this step. It is idempotent; conflicting evidence stops
 the correction for review without blocking normal grading. Check its workflow
 step for errors even if the rest of the grader succeeds.
+
+### Prospective multi-slate SOG role study
+
+`nhl_sog_role_study.py` is an observation-only experiment, policy
+`sog-role-study-v1-cutoff30`. It does not import the December 3 exploratory
+cohort into its evaluation and never feeds rankings, grades or recommendations.
+
+After normal publication and free-role collection, each engine run saves SOG
+UNDER candidates from the existing positive-estimate research pool (including
+both eligible and research-only candidates) in `SOG_Study_Captures`. Quotes
+must be at most two hours old. Captures must occur at least 30 minutes before
+the scheduled start. Per-run snapshots are retained for up to 90 days; retries
+do not rewrite a snapshot. The latest qualifying saved snapshot is used once
+per game/team/player. Multiple offers within a run use a deterministic
+serialized-input tie-break, not the eventual outcome. This does not represent
+every offered lower or an independently selected betting portfolio.
+
+Two signals are frozen before outcomes are observed:
+
+- **Projected promotion:** a lower-numbered forward line or defense pair than
+  the latest sourced pregame projected assignment for a prior game on the same
+  team, within 14 days. Forward/defense switches, missing/ambiguous IDs or roles,
+  D4 and other nonstandard groups stay UNKNOWN. Current role captures must be
+  no more than six hours old. A top-line label alone is not a promotion.
+- **Minutes-only baseline:** recent mean minutes exceed the earlier mean by
+  at least max(2 minutes, 15% of the earlier mean). Missing baselines stay unknown.
+
+The target is final ice time exceeding the frozen recent mean by at least
+max(2 minutes, 15% of that mean). This measures workload, not confirmation of
+actual linemates or PP units. No goalie role, absence, or PP prediction is
+inferred. Roles captured after the recorded quote are labeled AFTER_QUOTE;
+prices are historical captured offers, not guaranteed executable at signal time.
+
+The grader workflow builds `SOG_Study_Results`, `SOG_Study_Summary` and
+`SOG_Study_Status`. Both predictors are compared on the same complete-case
+sample, reporting true/false positives and negatives, precision, recall and
+the baseline increase rate. Missing evidence, zero ice time and nonfinal games
+are excluded from that comparison and counted separately. Per-candidate
+shadow outcomes and equal-stake captured-price returns remain separate from
+the predictive test. Overall return totals repeat on each signal's summary
+row; do not add them together. Shared games and players create dependence.
+
+At most 64 game requests are started within a 120-second request-start budget,
+newest dates first. Previously measured final results for an identical frozen
+capture can be reused on fetch failure/budget exhaustion; ACTUAL_REUSED and
+ACTUAL_CHECKED_AT identify that explicitly. Missing final stats are not zeros.
+`SOG_Study_Capture_Status` exposes skipped quotes and late captures. Failed
+report builds are marked FAILED, not successful empty cohorts.
+
+No automatic sample-size threshold enables recommendations. Review coverage,
+multiple slates, false alarms and held-out results before any policy change.
+After pushing, run the engine before the cutoff to start collecting; scheduled
+graders then evaluate the saved cohorts. No additional secrets are required.

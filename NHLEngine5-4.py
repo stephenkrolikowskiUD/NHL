@@ -1858,6 +1858,12 @@ try:
                  all_skaters + all_goalies, wb, runlog.run_id, archive)
 except Exception as error:
     print('Free role observer warning: ' + type(error).__name__)
+try:
+    from nhl_sog_role_study import capture as capture_sog_study
+    capture_sog_study(wb, candidates, schedule_rows, all_skaters,
+                      datetime.now(EASTERN), runlog.run_id)
+except Exception as error:
+    print('Observation-only SOG study capture warning: ' + type(error).__name__)
 print(f"🏒 NHL ENGINE v1.2 — RUN COMPLETE")
 print(f"{'='*50}")
 print(f"  📅 Date: {TODAY}")

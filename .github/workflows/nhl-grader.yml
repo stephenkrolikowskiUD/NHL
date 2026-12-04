@@ -44,3 +44,7 @@ jobs:
       - name: Track fixed SOG lower research cohort
         if: ${{ !cancelled() }}
         run: python nhl_sog_tracking.py
+
+      - name: Evaluate prospective SOG role study
+        if: ${{ !cancelled() }}
+        run: python nhl_sog_role_study.py
