@@ -445,3 +445,29 @@ After pushing: run the **NHL engine** once to begin retention, then run the
 **NHL Grader** workflow to build the report (or let its morning schedule run).
 Before games finish, actual workload will correctly remain pending/unavailable.
 No additional secrets or subscriptions are required.
+
+### Fixed December 3 SOG lower observation cohort
+
+`nhl_sog_cohort_2026-12-03.json` freezes the 88 SOG lower research candidates
+from the December 3 audit, including original lines, books, prices, workload
+measurements and available role observations. It is NOT a published pick list.
+All 88 remain included regardless of later outcomes or missing context. Role
+captures after the quoted offer are labeled AFTER_QUOTE, not treated as inputs
+available when that offer was recorded. Role/PP assignments remain unverified.
+
+The NHL Grader workflow writes `SOG_Lower_Tracking` and `SOG_Lower_Summary`.
+The tracker requires an official final game matching native game/player IDs,
+team and start time. It compares final shots against the frozen line and shows
+final minutes plus the change from the captured recent-minutes baseline.
+Live games, missing stats and missing players stay pending; zero ice time is
+not a winning under. There is no automatic recommendation promotion and no
+tracking writes to Daily_Picks or the production role feed.
+
+A separate guarded workflow step corrects only ACTUAL_STAT on the two reviewed
+Jack Eichel SOG 2.5 rows for November 13 (game 2026020311), from 5 to 6.
+It rechecks the official final box score, verifies the existing OVER win and
+UNDER loss, saves before-images to `SOG_Correction_Audit`, rejects ledger drift,
+and reads back the correction. HIT, RESULT, prices and publication evidence
+are never edited by this step. It is idempotent; conflicting evidence stops
+the correction for review without blocking normal grading. Check its workflow
+step for errors even if the rest of the grader succeeds.

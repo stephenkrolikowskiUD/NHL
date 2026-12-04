@@ -21,7 +21,8 @@ COVERAGE = 'Free_Role_Coverage_History'
 DETAIL = 'Free_Role_Verification'
 DAILY = 'Free_Role_Verification_Daily'
 STATUS = 'Free_Role_Verification_Status'
-ALLOWED = {HISTORY, COVERAGE, DETAIL, DAILY, STATUS}
+ALLOWED = {HISTORY, COVERAGE, DETAIL, DAILY, STATUS,
+           'SOG_Lower_Tracking', 'SOG_Lower_Summary', 'SOG_Correction_Audit'}
 EASTERN = ZoneInfo('America/New_York')
 
 

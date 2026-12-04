@@ -30,9 +30,17 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pandas numpy requests pytz gspread google-auth
 
+      - name: Correct reviewed Eichel shot count without changing grades
+        continue-on-error: true
+        run: python nhl_sog_tracking.py --correct-eichel
+
       - name: Run NHL grader
         run: python NHLGrader5-4.py
 
       - name: Build observation-only role verification report
         if: ${{ !cancelled() }}
         run: python nhl_role_verification.py
+
+      - name: Track fixed SOG lower research cohort
+        if: ${{ !cancelled() }}
+        run: python nhl_sog_tracking.py
