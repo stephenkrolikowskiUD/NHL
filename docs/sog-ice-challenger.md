@@ -1,5 +1,45 @@
 # Observation-only SOG ice-time challenger
 
+## Current: two-sided version 2
+
+Policy `nhl-sog-ice-shadow-v2-two-sided` starts a new prospective study in
+`SOG_Ice_V2_Captures`, `SOG_Ice_V2_Capture_Status`, `SOG_Ice_V2_Results`,
+`SOG_Ice_V2_Summary` and `SOG_Ice_V2_Status`. Version 1 tabs remain untouched
+and are no longer refreshed by this script. No old lower prices are invented and
+no old over-only records are retroactively assigned a two-sided decision.
+
+Every qualifying candidate, including Robertson, follows identical rules:
+
+1. Freeze both sides' captured prices/books at the same reference line. Reference
+   over/under odds provide the no-vig prior; each side's best captured odds provide
+   its own payout. Both sides must have valid quotes. Missing inputs are skipped
+   with a capture-status reason, not mislabeled as a model pass.
+2. Compute baseline and ice-time-adjusted over/under probabilities and expected
+   returns. Conditional under probability complements over; the historical push
+   fraction scales expected returns for both sides.
+3. Each model chooses the highest positive estimated return. Neither positive,
+   or equal estimated returns within numerical tolerance, means PASS. This is an
+   unvalidated research rule, not a live betting recommendation.
+4. Freeze decisions/reasons before the game. Outcome grading cannot choose the
+   winning side afterward. Lower payouts use lower odds, not inverse over returns.
+
+Results expose both counterfactual side returns plus the baseline and challenger's
+chosen-side returns. Never add both side returns as a portfolio. Summary groups
+SELECTED, OVER, UNDER and PASS are separate for BASE and SHADOW, crossed with
+ALL/STABLE/CHANGING/UNKNOWN workload. SELECTED includes each non-pass candidate
+once. Passes have zero stakes and blank net return/ROI; their observed outcomes
+and prediction errors are still measurable. Do not add overlapping summary groups.
+
+Changing/unknown workload can yield an experimental lower, explicitly observation
+only. This does not relax the production lower safety gate. Player detail supports
+Robertson review without fitting a Robertson-specific rule. Same timing, history,
+final-boxscore, deduplication and missing-data safeguards as version 1 below apply.
+
+After pushing, run the engine at least 30 minutes before a game, then the grader
+after it finishes. No new credentials or live-ranking changes are required.
+
+## Original version 1 design (retained for provenance)
+
 Policy `nhl-sog-ice-shadow-v1`. No live pick, grade, role or ranking changes.
 Runs after normal engine publication and separately in the grader workflow.
 

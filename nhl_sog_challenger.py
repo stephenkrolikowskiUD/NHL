@@ -10,12 +10,12 @@ from nhl_research import number, normalized_name, season_rows, toi_minutes, work
 from nhl_role_verification import read_rows, write_rows, instant, EASTERN
 from nhl_sog_tracking import fetch_box, result_for
 
-POLICY = 'nhl-sog-ice-shadow-v1'
+POLICY = 'nhl-sog-ice-shadow-v2-two-sided'
 MODE = 'OBSERVATION_ONLY'
-HISTORY = 'SOG_Ice_Captures'
-RESULTS = 'SOG_Ice_Results'
-SUMMARY = 'SOG_Ice_Summary'
-STATUS = 'SOG_Ice_Status'
+HISTORY = 'SOG_Ice_V2_Captures'
+RESULTS = 'SOG_Ice_V2_Results'
+SUMMARY = 'SOG_Ice_V2_Summary'
+STATUS = 'SOG_Ice_V2_Status'
 
 
 def quote_time(value):
@@ -33,7 +33,7 @@ def quote_time(value):
         return None
 
 
-def estimate(values, line, over, under, payout_odds):
+def estimate(values, line, over, under, payout_odds, side='OVER'):
     implied = lambda o: abs(o)/(abs(o)+100) if o < 0 else 100/(o+100)
     wins, losses = sum(v > line for v in values), sum(v < line for v in values)
     n = wins+losses
@@ -41,8 +41,27 @@ def estimate(values, line, over, under, payout_odds):
         return None
     prior = implied(over)/(implied(over)+implied(under))
     probability = (wins+20*prior)/(n+20)
+    if side == 'UNDER':
+        probability = 1-probability
     payout = payout_odds/100 if payout_odds > 0 else 100/abs(payout_odds)
     return dict(probability=probability, ev=100*n/len(values)*(probability*payout-(1-probability)), games=n)
+
+
+def decision(estimates):
+    over, under = estimates['OVER']['ev'], estimates['UNDER']['ev']
+    if max(over, under) <= 0:
+        return 'PASS', 'Neither side has positive estimated return'
+    if abs(over-under) <= 1e-9:
+        return 'PASS', 'Equal side estimates; no directional preference'
+    return ('OVER' if over > under else 'UNDER'), 'Highest positive estimated return; observation only'
+
+
+def side_units(outcome, side, odds):
+    if side == 'PASS' or outcome not in ('OVER', 'UNDER', 'PUSH'):
+        return ''
+    if outcome == 'PUSH':
+        return 0
+    return (odds/100 if odds > 0 else 100/abs(odds)) if outcome == side else -1
 
 
 def snapshots(props, roster, logs, schedule, now, season, kind=2):
@@ -71,8 +90,9 @@ def snapshots(props, roster, logs, schedule, now, season, kind=2):
         if line is None or line < 0 or over is None or under is None or min(abs(over), abs(under)) < 100:
             skipped['MARKET'] += 1
             continue
-        price = capture_pick_price(dict(player=player['player_name'], prop_type='SOG', line=line, lean='OVER'), [prop], quote.isoformat())
-        if price.get('PRICE_STATUS') != 'CAPTURED':
+        prices = {side: capture_pick_price(dict(player=player['player_name'], prop_type='SOG', line=line, lean=side),
+                                          [prop], quote.isoformat()) for side in ('OVER', 'UNDER')}
+        if any(price.get('PRICE_STATUS') != 'CAPTURED' for price in prices.values()):
             skipped['PRICE'] += 1
             continue
         history = {}
@@ -95,19 +115,22 @@ def snapshots(props, roster, logs, schedule, now, season, kind=2):
         expected = .5*mean(minutes[:3])+.5*mean(minutes)
         rate = sum(float(r['SOG']) for r in recent)/sum(minutes)
         scaled = [float(r['SOG'])/m*expected for r, m in zip(recent, minutes)]
-        base = estimate([float(r['SOG']) for r in base_rows], line, over, under, price['PICK_ODDS'])
-        shadow = estimate(scaled, line, over, under, price['PICK_ODDS'])
-        if base is None or shadow is None:
+        base = {side: estimate([float(r['SOG']) for r in base_rows], line, over, under, prices[side]['PICK_ODDS'], side)
+                for side in prices}
+        shadow = {side: estimate(scaled, line, over, under, prices[side]['PICK_ODDS'], side) for side in prices}
+        if any(value is None for value in list(base.values())+list(shadow.values())):
             skipped['DECISIVE_SAMPLE'] += 1
             continue
         state = workload.get('WORKLOAD_STATUS', 'UNKNOWN')
         state = state if state in ('STABLE', 'CHANGING') else 'UNKNOWN'
         frozen = dict(player=player['player_name'], player_id=pid, team=team, date=day,
                       game_id=str(game['GAME_ID']), start=start.isoformat(), quote_at=quote.isoformat(),
-                      line=line, odds=price['PICK_ODDS'], book=price['PICK_BOOK'], recent_min=mean(minutes[:3]),
+                      line=line, prices=prices, reference_over_odds=over, reference_under_odds=under,
+                      recent_min=mean(minutes[:3]),
                       expected_min=expected, min_spread=max(2., pstdev(minutes)), shot_rate=rate,
                       expected_sog=rate*expected, workload=state, workload_reason=workload.get('WORKLOAD_REASON', ''),
-                      base=base, shadow=shadow, history=recent)
+                      base=base, shadow=shadow, base_decision=decision(base)[0], shadow_decision=decision(shadow)[0],
+                      base_reason=decision(base)[1], shadow_reason=decision(shadow)[1], history=recent)
         output.append(dict(POLICY=POLICY, MODE=MODE, DATE=day, CAPTURED_AT=now.isoformat(),
                            SAMPLE_KEY=str(game['GAME_ID'])+'|'+pid, INPUTS_JSON=json.dumps(frozen, sort_keys=True),
                            RECOMMENDATION_ALLOWED=False))
@@ -125,7 +148,7 @@ def capture(book, props, roster, logs, schedule, now, season, run_id, kind=2):
         rows = list(kept.values()); write_rows(book, HISTORY, rows, list(rows[0]))
     status = dict(MODE=MODE, POLICY=POLICY, CAPTURED_AT=now.isoformat(), RUN_ID=run_id,
                   NEW_ROWS=sum(k[0] == run_id for k in kept), SKIPPED=json.dumps(skipped), RECOMMENDATION_ALLOWED=False)
-    write_rows(book, 'SOG_Ice_Capture_Status', [status], list(status))
+    write_rows(book, 'SOG_Ice_V2_Capture_Status', [status], list(status))
 
 
 def report(captures, now, fetch=fetch_box):
@@ -148,26 +171,40 @@ def report(captures, now, fetch=fetch_box):
                 boxes[gid] = None
         actual = result_for(p, boxes.get(gid))
         result = actual['SHADOW_RESULT']
-        net = (p['odds']/100 if p['odds'] > 0 else 100/abs(p['odds'])) if result == 'OVER' else -1 if result == 'UNDER' else 0 if result == 'PUSH' else ''
+        side_nets = {side: side_units(result, side, p['prices'][side]['PICK_ODDS']) for side in ('OVER', 'UNDER')}
         results.append(dict(MODE=MODE, POLICY=POLICY, SAMPLE_KEY=row['SAMPLE_KEY'], DATE=p['date'], PLAYER=p['player'],
                             GAME_ID=gid, CAPTURED_AT=row['CAPTURED_AT'], WORKLOAD=p['workload'],
                             WORKLOAD_REASON=p['workload_reason'], EXPECTED_MIN=p['expected_min'], EXPECTED_SOG=p['expected_sog'],
-                            SHOTS_PER_MIN=p['shot_rate'], CAPTURED_LINE=p['line'], CAPTURED_ODDS=p['odds'], BOOK=p['book'],
-                            BASE_PROB=p['base']['probability'], SHADOW_PROB=p['shadow']['probability'],
-                            BASE_ELIGIBLE=p['base']['ev'] > 0, SHADOW_ELIGIBLE=p['shadow']['ev'] > 0,
-                            **actual, NET_UNITS=net, CHECKED_AT=now.isoformat(), RECOMMENDATION_ALLOWED=False))
+                            SHOTS_PER_MIN=p['shot_rate'], CAPTURED_LINE=p['line'],
+                            OVER_ODDS=p['prices']['OVER']['PICK_ODDS'], UNDER_ODDS=p['prices']['UNDER']['PICK_ODDS'],
+                            OVER_BOOK=p['prices']['OVER']['PICK_BOOK'], UNDER_BOOK=p['prices']['UNDER']['PICK_BOOK'],
+                            QUOTE_AT=p['quote_at'],
+                            BASE_OVER_PROB=p['base']['OVER']['probability'], BASE_UNDER_PROB=p['base']['UNDER']['probability'],
+                            SHADOW_OVER_PROB=p['shadow']['OVER']['probability'], SHADOW_UNDER_PROB=p['shadow']['UNDER']['probability'],
+                            BASE_OVER_EV=p['base']['OVER']['ev'], BASE_UNDER_EV=p['base']['UNDER']['ev'],
+                            SHADOW_OVER_EV=p['shadow']['OVER']['ev'], SHADOW_UNDER_EV=p['shadow']['UNDER']['ev'],
+                            BASE_DECISION=p['base_decision'], SHADOW_DECISION=p['shadow_decision'],
+                            BASE_REASON=p['base_reason'], SHADOW_REASON=p['shadow_reason'],
+                            BASE_NET_UNITS=side_nets.get(p['base_decision'], ''),
+                            SHADOW_NET_UNITS=side_nets.get(p['shadow_decision'], ''),
+                            OVER_NET_UNITS=side_nets['OVER'], UNDER_NET_UNITS=side_nets['UNDER'],
+                            **actual, CHECKED_AT=now.isoformat(), RECOMMENDATION_ALLOWED=False))
     summary = []
     for workload in ('ALL', 'STABLE', 'CHANGING', 'UNKNOWN'):
-        for label, field in [('ALL_TRACKED', None), ('BASE_OVER', 'BASE_ELIGIBLE'), ('SHADOW_OVER', 'SHADOW_ELIGIBLE')]:
-            group = [r for r in results if (workload == 'ALL' or r['WORKLOAD'] == workload) and (field is None or r[field])]
-            settled = [r for r in group if r['NET_UNITS'] != '']; n = len(settled)
-            summary.append(dict(MODE=MODE, POLICY=POLICY, WORKLOAD=workload, GROUP=label, TRACKED=len(group), SETTLED=n,
-                                PENDING_OR_UNRESOLVED=len(group)-n, SLATES=len({r['DATE'] for r in settled}),
-                                NET_UNITS=sum(r['NET_UNITS'] for r in settled),
-                                ROI_PCT=100*sum(r['NET_UNITS'] for r in settled)/n if n else '',
-                                TOI_MAE=mean(abs(float(r['FINAL_TOI_MIN'])-r['EXPECTED_MIN']) for r in settled) if n else '',
-                                SOG_MAE=mean(abs(float(r['FINAL_SOG'])-r['EXPECTED_SOG']) for r in settled) if n else '',
-                                RECOMMENDATION_ALLOWED=False))
+        for model in ('BASE', 'SHADOW'):
+            for side in ('SELECTED', 'OVER', 'UNDER', 'PASS'):
+                group = [r for r in results if (workload == 'ALL' or r['WORKLOAD'] == workload)
+                         and (r[model+'_DECISION'] != 'PASS' if side == 'SELECTED' else r[model+'_DECISION'] == side)]
+                observed = [r for r in group if r['OVER_NET_UNITS'] != '']
+                settled = [r for r in observed if r[model+'_NET_UNITS'] != '']; n = len(settled)
+                summary.append(dict(MODE=MODE, POLICY=POLICY, WORKLOAD=workload, GROUP=model+'_'+side,
+                                    TRACKED=len(group), OBSERVED=len(observed), SETTLED=n,
+                                    PENDING_OR_UNRESOLVED=len(group)-len(observed), SLATES=len({r['DATE'] for r in observed}),
+                                    NET_UNITS=sum(r[model+'_NET_UNITS'] for r in settled) if side != 'PASS' else '',
+                                    ROI_PCT=100*sum(r[model+'_NET_UNITS'] for r in settled)/n if n else '',
+                                    TOI_MAE=mean(abs(float(r['FINAL_TOI_MIN'])-r['EXPECTED_MIN']) for r in observed) if observed else '',
+                                    SOG_MAE=mean(abs(float(r['FINAL_SOG'])-r['EXPECTED_SOG']) for r in observed) if observed else '',
+                                    RECOMMENDATION_ALLOWED=False))
     return results, summary
 
 
