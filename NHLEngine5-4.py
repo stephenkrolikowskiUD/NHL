@@ -1864,6 +1864,12 @@ try:
                       datetime.now(EASTERN), runlog.run_id)
 except Exception as error:
     print('Observation-only SOG study capture warning: ' + type(error).__name__)
+try:
+    from nhl_sog_challenger import capture as capture_ice_shadow
+    capture_ice_shadow(wb, all_props, roster, skater_logs, schedule_rows,
+                       datetime.now(EASTERN), CURRENT_SEASON, runlog.run_id, GAME_TYPE)
+except Exception as error:
+    print('Observation-only SOG ice challenger warning: ' + type(error).__name__)
 print(f"🏒 NHL ENGINE v1.2 — RUN COMPLETE")
 print(f"{'='*50}")
 print(f"  📅 Date: {TODAY}")

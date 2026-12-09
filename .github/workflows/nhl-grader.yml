@@ -48,3 +48,7 @@ jobs:
       - name: Evaluate prospective SOG role study
         if: ${{ !cancelled() }}
         run: python nhl_sog_role_study.py
+
+      - name: Evaluate observation-only SOG ice-time challenger
+        if: ${{ !cancelled() }}
+        run: python nhl_sog_challenger.py
