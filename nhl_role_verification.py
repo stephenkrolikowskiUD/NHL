@@ -21,7 +21,7 @@ COVERAGE = 'Free_Role_Coverage_History'
 DETAIL = 'Free_Role_Verification'
 DAILY = 'Free_Role_Verification_Daily'
 STATUS = 'Free_Role_Verification_Status'
-ALLOWED = {HISTORY, COVERAGE, DETAIL, DAILY, STATUS,
+ALLOWED = {HISTORY, COVERAGE, DETAIL, DAILY, STATUS, 'Free_Role_Capture_Status', 'Free_Role_Flag_Review',
            'SOG_Lower_Tracking', 'SOG_Lower_Summary', 'SOG_Correction_Audit',
            'SOG_Study_Captures', 'SOG_Study_Results', 'SOG_Study_Summary',
            'SOG_Study_Status', 'SOG_Study_Capture_Status'}
@@ -153,6 +153,32 @@ DETAIL_COLUMNS = ['MODE', 'REPORT_AT', 'OBSERVATION_ID', 'RUN_ID', 'DATE', 'GAME
                   'RECOMMENDATION_ALLOWED']
 
 
+def review_flags(details, history):
+    """Explain later updates without rewriting first-capture evidence."""
+    reviews = []
+    for row in details:
+        if row.get('AVAILABILITY_CHECK') != 'REPORTED_ABSENCE_PLAYED_REVIEW':
+            continue
+        peers = [p for p in history if all(str(p.get(k)) == str(row.get(k))
+                 for k in ('GAME_ID', 'TEAM', 'PLAYER_ID'))
+                 and p.get('AVAILABILITY') == 'PROJECTED_ACTIVE'
+                 and instant(p.get('OBSERVED_AT')) and instant(row.get('OBSERVED_AT'))
+                 and instant(p['OBSERVED_AT']) > instant(row['OBSERVED_AT'])]
+        pregame = [p for p in peers if eligibility(p) == 'PREGAME']
+        late = [p for p in peers if eligibility(p) == 'LATE']
+        status = ('LATER_PREGAME_ACTIVE' if pregame else
+                  'ACTIVE_UPDATE_ONLY_AFTER_START' if late else 'NO_VERIFIED_ACTIVE_UPDATE')
+        reviews.append({**{k: row.get(k, '') for k in
+                        ('OBSERVATION_ID', 'DATE', 'GAME_ID', 'TEAM', 'PLAYER_ID', 'PLAYER_NAME',
+                         'AVAILABILITY', 'OBSERVED_AT', 'GAME_START', 'ACTUAL_TOI_MIN', 'SOURCE',
+                         'CONTENT_HASH', 'ACTUAL_SOURCE')},
+                        'MODE': MODE, 'REVIEW_STATUS': status,
+                        'LATER_ACTIVE_AT': min((p['OBSERVED_AT'] for p in pregame or late), default=''),
+                        'SOURCE_REVIEW': 'RETAINED_HISTORY_CHECK_ONLY',
+                        'RECOMMENDATION_ALLOWED': False})
+    return reviews
+
+
 def build_report(observations, coverage, now, fetch):
     """Last seven ET slate dates; earliest eligible capture per game/team/player.
 
@@ -238,7 +264,14 @@ def run_report(book, now, fetch=None):
     status = dict(MODE=MODE, REPORT_AT=now.isoformat(), STATUS='BUILDING', ERROR='', RECOMMENDATION_ALLOWED=False)
     write_rows(book, STATUS, [status], list(status))
     try:
-        details, daily = build_report(read_rows(book, HISTORY), read_rows(book, COVERAGE), now, fetch or limited_fetch)
+        history = read_rows(book, HISTORY)
+        details, daily = build_report(history, read_rows(book, COVERAGE), now, fetch or limited_fetch)
+        # Retain flagged cases beyond the report's rolling seven-day window.
+        reviews = {r['OBSERVATION_ID']: r for r in read_rows(book, 'Free_Role_Flag_Review')}
+        reviews.update({r['OBSERVATION_ID']: r for r in review_flags(details, history)})
+        if reviews:
+            values = list(reviews.values())
+            write_rows(book, 'Free_Role_Flag_Review', values, list(values[0]))
         write_rows(book, DETAIL, details, DETAIL_COLUMNS)
         write_rows(book, DAILY, daily, list(daily[0]))
         status['STATUS'] = 'READY' if details else 'WAITING_FOR_HISTORY'
