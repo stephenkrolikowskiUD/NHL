@@ -38,6 +38,24 @@ final-boxscore, deduplication and missing-data safeguards as version 1 below app
 After pushing, run the engine at least 30 minutes before a game, then the grader
 after it finishes. No new credentials or live-ranking changes are required.
 
+### Final-box grading reliability
+
+Transient HTTP/JSON failures receive three bounded attempts. Results distinguish
+NOT_STARTED from fetch failures and retain per-game error type/HTTP status. A
+report with fetch errors is DEGRADED rather than silently READY.
+
+`SOG_Ice_V2_Final_Boxes` stores official final box scores only after game/start/
+team/player validation succeeds. A temporary unavailable response can reuse that
+final evidence, with FINAL_BOX_REUSED and the original ACTUAL_CHECKED_AT exposed.
+Cached boxes are revalidated for every candidate. Fresh contradictory identity or
+nonfinal responses never fall back silently; fresh final corrections supersede
+cached values. Missing players remain unresolved, not invented DNPs or losses.
+
+December 10 read-only replay of the saved December 9-10 captures at the original
+report timestamp produced 55 PLAYED, one NOT_LISTED_UNKNOWN and 162 NOT_STARTED.
+The prior unavailable fetch was not reproducible locally; diagnostics are needed
+to establish its original runtime cause. No historical decisions or prices changed.
+
 ## Original version 1 design (retained for provenance)
 
 Policy `nhl-sog-ice-shadow-v1`. No live pick, grade, role or ranking changes.

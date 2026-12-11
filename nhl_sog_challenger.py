@@ -1,6 +1,7 @@
 """Prospective ice-time/shot-rate challenger. No production selection outputs."""
 import json
 import os
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from statistics import mean, pstdev
@@ -16,6 +17,21 @@ HISTORY = 'SOG_Ice_V2_Captures'
 RESULTS = 'SOG_Ice_V2_Results'
 SUMMARY = 'SOG_Ice_V2_Summary'
 STATUS = 'SOG_Ice_V2_Status'
+CACHE = 'SOG_Ice_V2_Final_Boxes'
+
+
+def fetch_final_input(gid):
+    """Bounded retry of transient HTTP/JSON failures; never synthesize a result."""
+    for attempt in range(3):
+        try:
+            box = fetch_box(gid)
+            if not isinstance(box, dict):
+                raise ValueError('Box score response is not an object')
+            return box
+        except (requests.RequestException, ValueError):
+            if attempt == 2:
+                raise
+            time.sleep(attempt+1)
 
 
 def quote_time(value):
@@ -151,7 +167,8 @@ def capture(book, props, roster, logs, schedule, now, season, run_id, kind=2):
     write_rows(book, 'SOG_Ice_V2_Capture_Status', [status], list(status))
 
 
-def report(captures, now, fetch=fetch_box):
+def report(captures, now, fetch=fetch_final_input, final_boxes=None):
+    final_boxes = final_boxes if final_boxes is not None else {}
     selected = {}
     for row in sorted(captures, key=lambda r: r['CAPTURED_AT']):
         if row.get('POLICY') != POLICY or row.get('MODE') != MODE:
@@ -161,15 +178,34 @@ def report(captures, now, fetch=fetch_box):
         if not stamp or not start or not quote or not quote <= stamp <= min(now, start-timedelta(minutes=30)):
             continue
         selected.setdefault(row['SAMPLE_KEY'], (row, p))
-    results, boxes = [], {}
+    results, boxes, fetch_errors = [], {}, {}
     for row, p in selected.values():
         gid = p['game_id']
         if instant(p['start']) <= now and gid not in boxes:
             try:
-                boxes[gid] = fetch(gid) if len(boxes) < 64 else None
-            except (requests.RequestException, ValueError):
+                if len(boxes) >= 64:
+                    fetch_errors[gid] = 'FETCH_LIMIT'
+                    boxes[gid] = None
+                else:
+                    boxes[gid] = fetch(gid)
+                    if not isinstance(boxes[gid], dict):
+                        fetch_errors[gid] = 'EMPTY_OR_INVALID_RESPONSE'
+            except (requests.RequestException, ValueError) as error:
                 boxes[gid] = None
-        actual = result_for(p, boxes.get(gid))
+                code = getattr(getattr(error, 'response', None), 'status_code', None)
+                fetch_errors[gid] = type(error).__name__ + (':'+str(code) if code else '')
+        reused = False
+        if instant(p['start']) > now:
+            actual = dict(ACTUAL_STATUS='NOT_STARTED', FINAL_SOG='', FINAL_TOI_MIN='',
+                          SHADOW_RESULT='PENDING', TOI_CHANGE_FROM_RECENT='')
+        else:
+            actual = result_for(p, boxes.get(gid))
+            if actual['ACTUAL_STATUS'] == 'UNAVAILABLE' and gid in final_boxes:
+                cached = result_for(p, final_boxes[gid]['box'])
+                if cached['ACTUAL_STATUS'] in ('PLAYED', 'ZERO_ICE_TIME'):
+                    actual, reused = cached, True
+            if not reused and actual['ACTUAL_STATUS'] in ('PLAYED', 'ZERO_ICE_TIME'):
+                final_boxes[gid] = {'box': boxes[gid], 'checked_at': now.isoformat()}
         result = actual['SHADOW_RESULT']
         side_nets = {side: side_units(result, side, p['prices'][side]['PICK_ODDS']) for side in ('OVER', 'UNDER')}
         results.append(dict(MODE=MODE, POLICY=POLICY, SAMPLE_KEY=row['SAMPLE_KEY'], DATE=p['date'], PLAYER=p['player'],
@@ -188,7 +224,10 @@ def report(captures, now, fetch=fetch_box):
                             BASE_NET_UNITS=side_nets.get(p['base_decision'], ''),
                             SHADOW_NET_UNITS=side_nets.get(p['shadow_decision'], ''),
                             OVER_NET_UNITS=side_nets['OVER'], UNDER_NET_UNITS=side_nets['UNDER'],
-                            **actual, CHECKED_AT=now.isoformat(), RECOMMENDATION_ALLOWED=False))
+                            **actual, FETCH_ERROR=fetch_errors.get(gid, ''), FINAL_BOX_REUSED=reused,
+                            ACTUAL_CHECKED_AT=final_boxes[gid]['checked_at'] if reused else now.isoformat(),
+                            ACTUAL_SOURCE='https://api-web.nhle.com/v1/gamecenter/'+gid+'/boxscore',
+                            CHECKED_AT=now.isoformat(), RECOMMENDATION_ALLOWED=False))
     summary = []
     for workload in ('ALL', 'STABLE', 'CHANGING', 'UNKNOWN'):
         for model in ('BASE', 'SHADOW'):
@@ -218,10 +257,20 @@ def main():
     status = dict(MODE=MODE, POLICY=POLICY, CHECKED_AT=now.isoformat(), STATUS='BUILDING', RECOMMENDATION_ALLOWED=False)
     write_rows(book, STATUS, [status], list(status))
     try:
-        results, summary = report(read_rows(book, HISTORY), now)
+        final_boxes = {str(r['GAME_ID']): {'box': json.loads(r['BOX_JSON']), 'checked_at': r['CHECKED_AT']}
+                       for r in read_rows(book, CACHE)}
+        results, summary = report(read_rows(book, HISTORY), now, final_boxes=final_boxes)
+        if final_boxes:
+            cache_rows = [dict(GAME_ID=gid, CHECKED_AT=value['checked_at'], BOX_JSON=json.dumps(value['box']),
+                               MODE=MODE, RECOMMENDATION_ALLOWED=False) for gid, value in final_boxes.items()]
+            write_rows(book, CACHE, cache_rows, list(cache_rows[0]))
         write_rows(book, RESULTS, results, list(results[0]) if results else ['MODE', 'POLICY', 'SAMPLE_KEY'])
         write_rows(book, SUMMARY, summary, list(summary[0]))
-        status['STATUS'] = 'READY' if results else 'WAITING_FOR_CAPTURES'
+        failed = sum(bool(r['FETCH_ERROR']) for r in results)
+        status.update(STATUS=('DEGRADED' if failed else 'READY') if results else 'WAITING_FOR_CAPTURES',
+                      FETCH_ERROR_ROWS=failed, FINAL_ROWS=sum(r['ACTUAL_STATUS']=='PLAYED' for r in results),
+                      REUSED_FINAL_ROWS=sum(r['FINAL_BOX_REUSED'] for r in results),
+                      NOT_STARTED_ROWS=sum(r['ACTUAL_STATUS']=='NOT_STARTED' for r in results))
     except Exception:
         status['STATUS'] = 'FAILED'
         write_rows(book, STATUS, [status], list(status))

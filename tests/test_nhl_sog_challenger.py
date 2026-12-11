@@ -4,10 +4,51 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
 
-from nhl_sog_challenger import snapshots, report, quote_time, decision, side_units
+from nhl_sog_challenger import snapshots, report, quote_time, decision, side_units, fetch_final_input
+import requests
 
 
 class IceTests(unittest.TestCase):
+    def final_box(self):
+        return dict(id=1, gameState='OFF', startTimeUTC='2026-12-10T00:00:00Z',
+                    homeTeam={'abbrev': 'BOS'}, awayTeam={'abbrev': 'NYR'},
+                    playerByGameStats={'homeTeam': {'forwards': [{'playerId': 123, 'toi': '22:30', 'sog': 4}],
+                                                   'defense': [], 'goalies': []}})
+
+    def test_real_grading_cache_and_identity_safeguards(self):
+        rows = self.capture(); now = datetime(2026,12,10,12,tzinfo=timezone.utc); cache = {}
+        results, _ = report(rows, now, lambda gid: self.final_box(), cache)
+        self.assertEqual(results[0]['FINAL_SOG'], 4)
+        self.assertEqual(results[0]['FINAL_TOI_MIN'], 22.5)
+        self.assertAlmostEqual(results[0]['SHADOW_NET_UNITS'], 100/110)
+        def fail(gid):
+            raise requests.Timeout('test')
+        again, _ = report(rows, now, fail, cache)
+        self.assertEqual(again[0]['FINAL_SOG'], 4)
+        self.assertTrue(again[0]['FINAL_BOX_REUSED'])
+        self.assertEqual(again[0]['FETCH_ERROR'], 'Timeout')
+        wrong = self.final_box(); wrong['id'] = 999
+        mismatch, _ = report(rows, now, lambda gid: wrong, cache)
+        self.assertEqual(mismatch[0]['ACTUAL_STATUS'], 'GAME_MISMATCH')
+        self.assertEqual(mismatch[0]['SHADOW_NET_UNITS'], '')
+        # Fresh final corrections replace the cached actuals.
+        corrected = self.final_box(); corrected['playerByGameStats']['homeTeam']['forwards'][0]['sog'] = 1
+        changed, _ = report(rows, now, lambda gid: corrected, cache)
+        self.assertEqual(changed[0]['SHADOW_NET_UNITS'], -1)
+        self.assertFalse(changed[0]['FINAL_BOX_REUSED'])
+
+    def test_future_is_not_started_without_fetch(self):
+        with patch('nhl_sog_challenger.fetch_box') as fetch:
+            results, _ = report(self.capture(), datetime(2026,12,9,22,tzinfo=timezone.utc), fetch)
+        fetch.assert_not_called()
+        self.assertEqual(results[0]['ACTUAL_STATUS'], 'NOT_STARTED')
+
+    def test_retry_then_success(self):
+        with patch('nhl_sog_challenger.fetch_box', side_effect=[requests.Timeout(), self.final_box()]) as fetch:
+            with patch('nhl_sog_challenger.time.sleep'):
+                self.assertEqual(fetch_final_input('1')['gameState'], 'OFF')
+        self.assertEqual(fetch.call_count, 2)
+
     def test_engine_timestamp_format(self):
         self.assertEqual(quote_time('2026-12-09 02:59 PM EST').hour, 14)
         self.assertIsNone(quote_time('2026-12-09 02:59 PM EDT'))
