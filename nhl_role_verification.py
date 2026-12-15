@@ -182,7 +182,7 @@ def review_flags(details, history):
     return reviews
 
 
-def build_report(observations, coverage, now, fetch):
+def build_report(observations, coverage, now, fetch, final_boxes=None):
     """Last seven ET slate dates; earliest eligible capture per game/team/player.
 
     All runs remain in history. Later observations cannot replace a first
@@ -192,10 +192,16 @@ def build_report(observations, coverage, now, fetch):
     days = [(today-timedelta(days=n)).isoformat() for n in range(6, -1, -1)]
     rows = [r for r in observations if str(r.get('DATE')) in days]
     grouped = defaultdict(list)
+    boxes = dict(final_boxes or {})
     for r in rows:
         key = (str(r.get('DATE')), str(r.get('GAME_ID')), r.get('TEAM'), str(r.get('PLAYER_ID') or r.get('PLAYER_NAME')))
         grouped[key].append(r)
-    details, boxes = [], {}
+        gid = key[1]
+        if gid in boxes and eligibility(r) == 'PREGAME':
+            status = actual_workload(r, boxes[gid])['ACTUAL_STATUS']
+            if status not in ('PLAYED', 'ZERO_ICE_TIME', 'NOT_LISTED_UNKNOWN'):
+                del boxes[gid]
+    details = []
     for group in grouped.values():
         eligible = [r for r in group if eligibility(r) == 'PREGAME']
         chosen = min(eligible or group, key=lambda r: instant(r.get('OBSERVED_AT')) or datetime.max.replace(tzinfo=timezone.utc))
@@ -268,7 +274,21 @@ def run_report(book, now, fetch=None):
     write_rows(book, STATUS, [status], list(status))
     try:
         history = read_rows(book, HISTORY)
-        details, daily = build_report(history, read_rows(book, COVERAGE), now, fetch or limited_fetch)
+        # Read-only reuse across observation jobs; never feed these into official grading.
+        finals = {}
+        if history and os.getenv('NHL_SOG_REFRESH_FINALS') != '1':
+            for row in read_rows(book, 'SOG_Ice_V2_Final_Boxes'):
+                checked = instant(row.get('CHECKED_AT'))
+                if row.get('MODE') != MODE or not checked or checked > now:
+                    continue
+                try:
+                    box = json.loads(row.get('BOX_JSON', ''))
+                    start = instant(box.get('startTimeUTC')) if isinstance(box, dict) else None
+                    if start and start <= checked:
+                        finals[str(row['GAME_ID'])] = box
+                except (KeyError, TypeError, ValueError):
+                    continue
+        details, daily = build_report(history, read_rows(book, COVERAGE), now, fetch or limited_fetch, finals)
         # Retain flagged cases beyond the report's rolling seven-day window.
         reviews = {r['OBSERVATION_ID']: r for r in read_rows(book, 'Free_Role_Flag_Review')}
         reviews.update({r['OBSERVATION_ID']: r for r in review_flags(details, history)})

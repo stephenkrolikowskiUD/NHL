@@ -37,6 +37,29 @@ class IceTests(unittest.TestCase):
         self.assertEqual(changed[0]['SHADOW_NET_UNITS'], -1)
         self.assertFalse(changed[0]['FINAL_BOX_REUSED'])
 
+    def test_partial_final_retried_for_all_players_in_either_order(self):
+        now = datetime(2026,12,12,12,tzinfo=timezone.utc)
+        first = self.capture()[0]
+        player = dict(json.loads(first['INPUTS_JSON']), player_id='234', player='Second')
+        second = dict(first, SAMPLE_KEY='1|234', INPUTS_JSON=json.dumps(player))
+        partial = self.final_box()
+        partial['playerByGameStats']['homeTeam']['forwards'].append({'playerId':234,'toi':'17:00'})
+        complete = copy.deepcopy(partial)
+        complete['playerByGameStats']['homeTeam']['forwards'][1]['sog'] = 3
+        for rows in ([first, second], [second, first]):
+            cache = {}
+            results, _ = report(rows, now, lambda _: partial, cache)
+            self.assertEqual({r['ACTUAL_STATUS'] for r in results}, {'PLAYED', 'SOG_UNAVAILABLE'})
+            self.assertTrue(all(r['FETCH_ERROR'] for r in results))
+            with patch('nhl_sog_challenger.fetch_box', return_value=complete) as fetch:
+                for _ in range(2):
+                    results, _ = report(rows, now, fetch, cache)
+                    self.assertEqual({r['FINAL_SOG'] for r in results}, {3, 4})
+                fetch.assert_called_once_with('1')
+            results, _ = report(rows, now, lambda _: partial, cache, refresh_cache=True)
+            self.assertEqual({r['FINAL_SOG'] for r in results}, {3, 4})
+            self.assertEqual(cache['1']['box'], complete)
+
     def test_future_is_not_started_without_fetch(self):
         with patch('nhl_sog_challenger.fetch_box') as fetch:
             results, _ = report(self.capture(), datetime(2026,12,9,22,tzinfo=timezone.utc), fetch)

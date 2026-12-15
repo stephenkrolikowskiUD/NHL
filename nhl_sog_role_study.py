@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 from nhl_role_verification import read_rows, write_rows, eligibility, instant, EASTERN
-from nhl_sog_tracking import fetch_box, result_for
+from nhl_sog_tracking import fetch_box, result_for, previous_final
 from role_history import norm
 
 POLICY = 'sog-role-study-v1-cutoff30'
@@ -113,7 +113,7 @@ def capture(book, candidates, schedule, roster, now, run_id):
     return list(unique.values())
 
 
-def report(captures, now, fetch=fetch_box, previous_results=()):
+def report(captures, now, fetch=fetch_box, previous_results=(), refresh_cache=False):
     selected = {}
     for r in captures:
         if r.get('POLICY')!=POLICY or r.get('MODE')!=MODE:
@@ -133,18 +133,23 @@ def report(captures, now, fetch=fetch_box, previous_results=()):
         actual_checked=now.isoformat()
         measured=dict(ACTUAL_STATUS='NOT_STARTED',FINAL_SOG='',FINAL_TOI_MIN='',SHADOW_RESULT='PENDING',TOI_CHANGE_FROM_RECENT='')
         if start<=now and p['player_id']:
-            if gid not in cache:
+            old=prior.get(capture_row['SAMPLE_KEY'],{})
+            same = old.get('POLICY') == POLICY and old.get('CAPTURED_AT') == capture_row['CAPTURED_AT']
+            # Older results identify the frozen capture but predate these two columns.
+            if same and 'TEAM' not in old and 'GAME_START' not in old:
+                old = dict(old, TEAM=p['team'], GAME_START=p['start'])
+            saved = previous_final(p, old, now) if same else None
+            if gid not in cache and (not saved or refresh_cache):
                 try:
                     cache[gid]=fetch(gid) if len(cache)<64 and time.monotonic()<deadline else None
                 except (requests.RequestException,ValueError):
                     cache[gid]=None
-            measured=result_for(p,cache[gid])
-            old=prior.get(capture_row['SAMPLE_KEY'],{})
-            if (measured['ACTUAL_STATUS']=='UNAVAILABLE' and old.get('CAPTURED_AT')==capture_row['CAPTURED_AT']
-                    and old.get('ACTUAL_STATUS')=='PLAYED'):
-                measured={k:old.get(k,'') for k in measured}
+            measured=result_for(p,cache.get(gid))
+            if saved and measured['ACTUAL_STATUS'] in {
+                    'UNAVAILABLE', 'SOG_UNAVAILABLE', 'MINUTES_UNAVAILABLE', 'INCOMPLETE_BOXSCORE', 'NOT_FINAL'}:
+                measured=saved
                 reused=True
-                actual_checked=old.get('ACTUAL_CHECKED_AT','')
+                actual_checked=old.get('ACTUAL_CHECKED_AT') or old['CHECKED_AT']
         elif not p['player_id']:
             measured['ACTUAL_STATUS']='IDENTITY_UNKNOWN'
         actual=increase(measured['FINAL_TOI_MIN'],p['recent_min']) if measured['ACTUAL_STATUS']=='PLAYED' else None
@@ -153,6 +158,7 @@ def report(captures, now, fetch=fetch_box, previous_results=()):
             profit=(p['odds']/100 if p['odds']>0 else 100/abs(p['odds'])) if measured['SHADOW_RESULT']=='UNDER' else -1 if measured['SHADOW_RESULT']=='OVER' else 0
         rows.append(dict(MODE=MODE,POLICY=POLICY,CHECKED_AT=now.isoformat(),SAMPLE_KEY=capture_row['SAMPLE_KEY'],
             DATE=p['date'],PLAYER=p['player'],PLAYER_ID=p['player_id'],GAME_ID=gid,CAPTURED_AT=capture_row['CAPTURED_AT'],
+            TEAM=p['team'],GAME_START=p['start'],
             CAPTURED_LINE=p['line'],CAPTURED_ODDS=p['odds'],BOOK=p['book'],QUOTE_AT=p['quote_at'],
             PROJECTED_ROLE=p['role'],PREVIOUS_PROJECTED_ROLE=p['previous_role'],ROLE_SIGNAL=p['role_signal'],
             ROLE_OBSERVATION_ID=p['role_observation_id'],PREVIOUS_ROLE_OBSERVATION_ID=p['previous_role_observation_id'],
@@ -197,7 +203,8 @@ def main():
     status=dict(MODE=MODE,CHECKED_AT=now.isoformat(),STATUS='BUILDING',RECOMMENDATION_ALLOWED=False)
     write_rows(book,STATUS,[status],list(status))
     try:
-        rows,summary=report(read_rows(book,HISTORY),now,previous_results=read_rows(book,DETAIL))
+        rows,summary=report(read_rows(book,HISTORY),now,previous_results=read_rows(book,DETAIL),
+                            refresh_cache=os.getenv('NHL_SOG_REFRESH_FINALS')=='1')
         # Preserve a stable empty-table schema before the first engine capture.
         write_rows(book,DETAIL,rows,list(rows[0]) if rows else ['MODE','POLICY','SAMPLE_KEY','RECOMMENDATION_ALLOWED'])
         write_rows(book,SUMMARY,summary,list(summary[0]))

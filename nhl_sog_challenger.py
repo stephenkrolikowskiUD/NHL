@@ -184,6 +184,10 @@ def capture(book, props, roster, logs, schedule, now, season, run_id, kind=2):
     write_rows(book, 'SOG_Ice_V2_Capture_Status', [status], list(status))
 
 
+SETTLED_ACTUALS = {'PLAYED', 'ZERO_ICE_TIME'}
+CACHEABLE_ACTUALS = SETTLED_ACTUALS | {'NOT_LISTED_UNKNOWN'}
+
+
 def report(captures, now, fetch=fetch_final_input, final_boxes=None, refresh_cache=False):
     final_boxes = final_boxes if final_boxes is not None else {}
     selected = {}
@@ -199,47 +203,61 @@ def report(captures, now, fetch=fetch_final_input, final_boxes=None, refresh_cac
     cached_games = set()
     requests_made = 0
     rate_limited = False
-    # Oldest unresolved games get the first requests; resolved finals need none.
-    for row, p in sorted(selected.values(), key=lambda pair: pair[1]['start']):
+    ordered = sorted(selected.values(), key=lambda pair: instant(pair[1]['start']))
+    players = defaultdict(list)
+    for _, p in ordered:
+        if instant(p['start']) <= now:
+            players[p['game_id']].append(p)
+    # Evaluate each game as a unit: one player's complete line cannot certify
+    # the rest of the roster, and a weaker refresh must not replace good data.
+    for gid, group in players.items():
+        cache = final_boxes.get(gid)
+        prior = [result_for(p, cache['box'])['ACTUAL_STATUS'] for p in group] if cache else []
+        if prior and all(s in CACHEABLE_ACTUALS for s in prior) and not refresh_cache:
+            boxes[gid] = cache['box']
+            cached_games.add(gid)
+            continue
+        if rate_limited or requests_made >= 24:
+            fetch_errors[gid] = 'DEFERRED_RATE_LIMIT' if rate_limited else 'FETCH_LIMIT'
+            continue
+        try:
+            if requests_made and fetch is fetch_final_input:
+                time.sleep(2)
+            requests_made += 1
+            box = fetch(gid)
+            if not isinstance(box, dict):
+                fetch_errors[gid] = 'EMPTY_OR_INVALID_RESPONSE'
+                continue
+            boxes[gid] = box
+            statuses = [result_for(p, box)['ACTUAL_STATUS'] for p in group]
+            regressed = any(old in SETTLED_ACTUALS and new not in SETTLED_ACTUALS
+                            for old, new in zip(prior, statuses))
+            if regressed or not all(s in CACHEABLE_ACTUALS for s in statuses):
+                if regressed or any(s != 'NOT_FINAL' for s in statuses):
+                    fetch_errors[gid] = 'INCOMPLETE_OR_MISMATCHED_FINAL'
+                if prior:
+                    continue
+            if any(s in SETTLED_ACTUALS for s in statuses):
+                final_boxes[gid] = {'box': box, 'checked_at': now.isoformat()}
+        except (requests.RequestException, ValueError) as error:
+            code = getattr(getattr(error, 'response', None), 'status_code', None)
+            fetch_errors[gid] = type(error).__name__ + (':'+str(code) if code else '')
+            rate_limited = rate_limited or code == 429
+
+    for row, p in ordered:
         gid = p['game_id']
-        if instant(p['start']) <= now and gid not in boxes:
-            try:
-                cache = final_boxes.get(gid)
-                usable = (cache and result_for(p, cache['box'])['ACTUAL_STATUS']
-                          in ('PLAYED', 'ZERO_ICE_TIME', 'NOT_LISTED_UNKNOWN'))
-                if usable and not refresh_cache:
-                    boxes[gid] = cache['box']
-                    cached_games.add(gid)
-                elif rate_limited:
-                    fetch_errors[gid] = 'DEFERRED_RATE_LIMIT'
-                    boxes[gid] = None
-                elif requests_made >= 24:
-                    fetch_errors[gid] = 'FETCH_LIMIT'
-                    boxes[gid] = None
-                else:
-                    if requests_made and fetch is fetch_final_input:
-                        time.sleep(2)
-                    requests_made += 1
-                    boxes[gid] = fetch(gid)
-                    if not isinstance(boxes[gid], dict):
-                        fetch_errors[gid] = 'EMPTY_OR_INVALID_RESPONSE'
-            except (requests.RequestException, ValueError) as error:
-                boxes[gid] = None
-                code = getattr(getattr(error, 'response', None), 'status_code', None)
-                fetch_errors[gid] = type(error).__name__ + (':'+str(code) if code else '')
-                rate_limited = rate_limited or code == 429
         reused = gid in cached_games
         if instant(p['start']) > now:
             actual = dict(ACTUAL_STATUS='NOT_STARTED', FINAL_SOG='', FINAL_TOI_MIN='',
                           SHADOW_RESULT='PENDING', TOI_CHANGE_FROM_RECENT='')
         else:
             actual = result_for(p, boxes.get(gid))
-            if actual['ACTUAL_STATUS'] == 'UNAVAILABLE' and gid in final_boxes:
+            if (not reused and gid in final_boxes and actual['ACTUAL_STATUS'] in
+                    {'UNAVAILABLE', 'SOG_UNAVAILABLE', 'MINUTES_UNAVAILABLE', 'NOT_LISTED_UNKNOWN',
+                     'INCOMPLETE_BOXSCORE', 'NOT_FINAL'}):
                 cached = result_for(p, final_boxes[gid]['box'])
-                if cached['ACTUAL_STATUS'] in ('PLAYED', 'ZERO_ICE_TIME'):
+                if cached['ACTUAL_STATUS'] in SETTLED_ACTUALS:
                     actual, reused = cached, True
-            if not reused and actual['ACTUAL_STATUS'] in ('PLAYED', 'ZERO_ICE_TIME'):
-                final_boxes[gid] = {'box': boxes[gid], 'checked_at': now.isoformat()}
         result = actual['SHADOW_RESULT']
         side_nets = {side: side_units(result, side, p['prices'][side]['PICK_ODDS']) for side in ('OVER', 'UNDER')}
         results.append(dict(MODE=MODE, POLICY=POLICY, SAMPLE_KEY=row['SAMPLE_KEY'], DATE=p['date'], PLAYER=p['player'],

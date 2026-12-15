@@ -71,6 +71,24 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(fetch.call_count,len({p['game_id'] for p in cohort['candidates']}))
         self.assertEqual(summary['PENDING_OR_UNRESOLVED'],88)
 
+    def test_prior_verified_shots_reused_and_outcome_recomputed(self):
+        cohort = json.loads(COHORT.read_text())
+        now = datetime(2026,12,6,tzinfo=timezone.utc)
+        fetch = Mock(return_value=None)
+        prior, _ = track(cohort, now, fetch)
+        for row in prior:
+            row.update(ACTUAL_STATUS='PLAYED', FINAL_TOI_MIN='19.5', FINAL_SOG='0',
+                       SHADOW_RESULT='OVER')
+        fetch.reset_mock()
+        rows, summary = track(cohort, now, fetch, prior)
+        fetch.assert_not_called()
+        self.assertEqual(summary['UNDER'], 88)
+        self.assertTrue(all(r['ACTUAL_REUSED'] for r in rows))
+        prior[0]['TEAM'] = 'wrong'
+        rows, _ = track(cohort, now, fetch, prior)
+        fetch.assert_called_once_with(prior[0]['GAME_ID'])
+        self.assertEqual(rows[0]['SHADOW_RESULT'], 'PENDING')
+
     def test_live_correction_guard_rejects_ledger_drift(self):
         from unittest.mock import patch
         book=Mock();sheet=book.worksheet.return_value

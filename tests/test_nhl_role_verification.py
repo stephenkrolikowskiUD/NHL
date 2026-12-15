@@ -1,4 +1,5 @@
 import copy
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
@@ -143,6 +144,20 @@ class VerificationTests(unittest.TestCase):
         module = Path('nhl_role_verification.py').read_text()
         self.assertNotIn('publish_receipts', module)
         self.assertNotIn('RECOMMENDATION_ALLOWED=True', module)
+
+    def test_only_matching_complete_observation_cache_avoids_request(self):
+        book = Book()
+        save_observations(book, {'observations':[observation()], 'coverage':[]}, 'run-1', NOW)
+        cache = book.add_worksheet('SOG_Ice_V2_Final_Boxes')
+        cache.rows = [dict(GAME_ID=2026020440, MODE=MODE, CHECKED_AT=NOW.isoformat(),
+                           BOX_JSON=json.dumps(box()))]
+        fetch = Mock(return_value=box())
+        details, _ = run_report(book, NOW, fetch)
+        fetch.assert_not_called()
+        self.assertEqual(details[0]['ACTUAL_TOI_MIN'], 18.5)
+        cache.rows[0]['BOX_JSON'] = json.dumps(dict(box(), id=123))
+        run_report(book, NOW, fetch)
+        fetch.assert_called_once_with('2026020440')
 
     def test_writes_only_dedicated_report_tabs_and_failure_status(self):
         book = Book()

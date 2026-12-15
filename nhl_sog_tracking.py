@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
-from nhl_role_verification import actual_workload, write_rows, instant
+from nhl_role_verification import actual_workload, read_rows, write_rows, instant
 
 COHORT = Path(__file__).with_name('nhl_sog_cohort_2026-12-03.json')
 MODE = 'OBSERVATION_ONLY'
@@ -35,7 +35,12 @@ def result_for(candidate, box):
     side = next(s for s in ('homeTeam','awayTeam') if box[s]['abbrev']==candidate['team'])
     people = [p for group in box['playerByGameStats'][side].values() if isinstance(group,list)
               for p in group if str(p.get('playerId'))==candidate['player_id']]
-    raw = people[0].get('sog')
+    return played_result(candidate, people[0].get('sog'), measured['ACTUAL_TOI_MIN'])
+
+
+def played_result(candidate, raw, minutes):
+    result = dict(ACTUAL_STATUS='PLAYED', FINAL_SOG='', FINAL_TOI_MIN=minutes,
+                  SHADOW_RESULT='PENDING', TOI_CHANGE_FROM_RECENT='')
     try:
         shots, line = float(raw), float(candidate['line'])
         if not math.isfinite(shots) or shots < 0 or not shots.is_integer() or not math.isfinite(line):
@@ -47,13 +52,32 @@ def result_for(candidate, box):
     try:
         baseline = float(candidate['recent_min'])
         if math.isfinite(baseline) and baseline > 0:
-            result['TOI_CHANGE_FROM_RECENT'] = round(measured['ACTUAL_TOI_MIN']-baseline,3)
+            result['TOI_CHANGE_FROM_RECENT'] = round(minutes-baseline,3)
     except (KeyError, ValueError, TypeError):
         pass
     return result
 
 
-def track(cohort, now, fetch=fetch_box):
+def previous_final(p, old, now):
+    """Reuse only verified measurements. Recompute the outcome from frozen inputs."""
+    if (old.get('MODE') != MODE or old.get('ACTUAL_STATUS') != 'PLAYED'
+            or str(old.get('GAME_ID')) != p['game_id'] or str(old.get('PLAYER_ID')) != p['player_id']
+            or old.get('TEAM') != p['team'] or instant(old.get('GAME_START')) != instant(p['start'])):
+        return None
+    checked = instant(old.get('ACTUAL_CHECKED_AT') or old.get('CHECKED_AT'))
+    if not checked or not instant(p['start']) <= checked <= now:
+        return None
+    try:
+        minutes = float(old['FINAL_TOI_MIN'])
+    except (KeyError, ValueError, TypeError):
+        return None
+    if not math.isfinite(minutes) or minutes <= 0:
+        return None
+    measured = played_result(p, old.get('FINAL_SOG'), minutes)
+    return measured if measured['ACTUAL_STATUS'] == 'PLAYED' else None
+
+
+def track(cohort, now, fetch=fetch_box, previous_results=(), refresh_cache=False):
     candidates = cohort['candidates']
     if cohort.get('mode') != MODE or len(candidates)!=88:
         raise ValueError('Unexpected research cohort')
@@ -61,12 +85,16 @@ def track(cohort, now, fetch=fetch_box):
     if len(keys)!=88:
         raise ValueError('Duplicate cohort member')
     cache, rows = {}, []
+    prior = {(str(r['GAME_ID']), str(r['PLAYER_ID'])): r for r in previous_results
+             if r.get('COHORT') == cohort['cohort']}
     for p in candidates:
         quote, start = instant(p['quote_at']), instant(p['start'])
         if not quote or not start or quote>=start or not p['player_id']:
             raise ValueError('Invalid frozen identity or quote timing')
         gid = p['game_id']
-        if gid not in cache and start<=now:
+        old = prior.get((gid, p['player_id']), {})
+        saved = previous_final(p, old, now)
+        if gid not in cache and start<=now and (not saved or refresh_cache):
             try:
                 cache[gid] = fetch(gid)
             except (requests.RequestException, ValueError):
@@ -74,7 +102,12 @@ def track(cohort, now, fetch=fetch_box):
         measured = result_for(p,cache.get(gid)) if start<=now else dict(
             ACTUAL_STATUS='NOT_STARTED', FINAL_SOG='', FINAL_TOI_MIN='',
             SHADOW_RESULT='PENDING', TOI_CHANGE_FROM_RECENT='')
+        reused = saved is not None and measured['ACTUAL_STATUS'] in {
+            'UNAVAILABLE', 'SOG_UNAVAILABLE', 'MINUTES_UNAVAILABLE', 'INCOMPLETE_BOXSCORE', 'NOT_FINAL'}
+        if reused:
+            measured = saved
         rows.append(dict(MODE=MODE, COHORT=cohort['cohort'], CHECKED_AT=now.isoformat(),
+            ACTUAL_REUSED=reused, ACTUAL_CHECKED_AT=(old.get('ACTUAL_CHECKED_AT') or old['CHECKED_AT']) if reused else now.isoformat(),
             PLAYER=p['player'], PLAYER_ID=p['player_id'], GAME_ID=gid, TEAM=p['team'],
             DATE=p['date'], GAME_START=p['start'], CAPTURED_LINE=p['line'],
             CAPTURED_ODDS=p['odds'], CAPTURED_BOOK=p['book'], QUOTE_AT=p['quote_at'],
@@ -159,7 +192,9 @@ def main():
     if args.correct_eichel:
         correct_eichel(book)
         return
-    rows,summary=track(json.loads(COHORT.read_text()),datetime.now(timezone.utc))
+    rows,summary=track(json.loads(COHORT.read_text()),datetime.now(timezone.utc),
+                       previous_results=read_rows(book,'SOG_Lower_Tracking'),
+                       refresh_cache=os.getenv('NHL_SOG_REFRESH_FINALS')=='1')
     write_rows(book,'SOG_Lower_Tracking',rows,list(rows[0]))
     write_rows(book,'SOG_Lower_Summary',[summary],list(summary))
     print(json.dumps(summary))

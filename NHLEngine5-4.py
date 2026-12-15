@@ -190,6 +190,7 @@ print(f"   Season: {CURRENT_SEASON}, Game Type: {'Playoffs' if GAME_TYPE==3 else
 # 📊 GOOGLE SHEETS AUTH
 # ═══════════════════════════════════════════════
 import gspread
+from gspread.utils import rowcol_to_a1
 from google.auth import default
 
 def get_gspread_client():
@@ -241,8 +242,15 @@ def safe_upload(name, rows):
     if ws.col_count < len(headers) or ws.row_count < len(rows) + 1:
         ws.resize(rows=max(ws.row_count, len(rows)+1), cols=max(ws.col_count, len(headers)))
     clean_rows = [[clean_cell(r.get(h, "")) for h in headers] for r in rows]
-    ws.clear()
-    ws.update([headers] + clean_rows)
+    # Keep the prior snapshot intact if the replacement request fails.
+    ws.update(range_name='A1', values=[headers] + clean_rows, value_input_option='RAW')
+    tail = []
+    if ws.row_count > len(rows) + 1:
+        tail.append(f'A{len(rows)+2}:{rowcol_to_a1(ws.row_count, ws.col_count)}')
+    if ws.col_count > len(headers):
+        tail.append(f'{rowcol_to_a1(1, len(headers)+1)}:{rowcol_to_a1(len(rows)+1, ws.col_count)}')
+    if tail:
+        ws.batch_clear(tail)
     print(f"  ✅ {name}: {len(rows)} rows, {len(headers)} cols")
     try:
         runlog.record_write(name, len(rows))
@@ -303,9 +311,9 @@ def to_num(val, default=0):
 def load_existing_logs(sheet_name, numeric_fields):
     try:
         ws = wb.worksheet(sheet_name)
-        rows = ws.get_all_records()
-    except Exception:
+    except gspread.exceptions.WorksheetNotFound:
         return []
+    rows = ws.get_all_records()
     cleaned = []
     for row in rows:
         rec = dict(row)
@@ -320,14 +328,14 @@ def load_existing_logs(sheet_name, numeric_fields):
 def load_existing_daily_picks(sheet_name, target_date):
     try:
         ws = wb.worksheet(sheet_name)
-        rows = ws.get_all_records()
-    except Exception:
+    except gspread.exceptions.WorksheetNotFound:
         return pd.DataFrame()
+    rows = ws.get_all_records()
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame(rows)
     if "DATE" not in df.columns:
-        return pd.DataFrame()
+        raise ValueError(f'{sheet_name}: missing DATE column')
     df["DATE"] = df["DATE"].map(normalize_date)
     return df[df["DATE"] == target_date].copy()
 
@@ -336,22 +344,20 @@ def refresh_clv_daily_picks(sheet_name, target_date, props_rows, timestamp_label
         return
     try:
         ws = wb.worksheet(sheet_name)
-        values = ws.get_all_values()
-    except Exception:
+    except gspread.exceptions.WorksheetNotFound:
         return
+    values = ws.get_all_values()
     if not values:
         return
-    rows = [list(r) for r in values]
-    headers = rows[0]
+    headers = list(values[0])
+    if len(set(headers)) != len(headers) or not {'DATE', 'player', 'prop_type', 'line'} <= set(headers):
+        raise ValueError(f'{sheet_name}: invalid pick headers')
     clv_cols = ['CLV_OPEN_LINE', 'CLV_LATEST_LINE', 'CLV_DELTA', 'CLV_LAST_UPDATE']
-    changed = False
+    edits = []
     for col in clv_cols:
         if col not in headers:
             headers.append(col)
-            for r in rows[1:]:
-                r.append('')
-            changed = True
-    rows[0] = headers
+            edits.append({'range': rowcol_to_a1(1, len(headers)), 'values': [[col]]})
     col_idx = {h: i for i, h in enumerate(headers)}
     line_map = {}
     for prop in props_rows:
@@ -364,9 +370,8 @@ def refresh_clv_daily_picks(sheet_name, target_date, props_rows, timestamp_label
             normalize_prop_metric(prop.get('METRIC', '')),
         )
         line_map[key] = latest_line
-    for r in rows[1:]:
-        while len(r) < len(headers):
-            r.append('')
+    for n, original in enumerate(values[1:], 2):
+        r = list(original) + [''] * (len(headers) - len(original))
         if normalize_date(r[col_idx['DATE']]) != target_date:
             continue
         key = (
@@ -383,29 +388,27 @@ def refresh_clv_daily_picks(sheet_name, target_date, props_rows, timestamp_label
             open_line = None
         new_latest = f"{latest_line:g}"
         new_delta = f"{(latest_line - open_line):+.1f}" if open_line is not None else ''
-        if open_line is not None and r[col_idx['CLV_OPEN_LINE']] != f"{open_line:g}":
-            r[col_idx['CLV_OPEN_LINE']] = f"{open_line:g}"
-            changed = True
-        if r[col_idx['CLV_LATEST_LINE']] != new_latest:
-            r[col_idx['CLV_LATEST_LINE']] = new_latest
-            changed = True
-        if r[col_idx['CLV_DELTA']] != new_delta:
-            r[col_idx['CLV_DELTA']] = new_delta
-            changed = True
-        if r[col_idx['CLV_LAST_UPDATE']] != timestamp_label:
-            r[col_idx['CLV_LAST_UPDATE']] = timestamp_label
-            changed = True
-    if changed:
-        ws.clear()
-        ws.update(rows, value_input_option='RAW')
+        updates = {'CLV_LATEST_LINE': new_latest, 'CLV_DELTA': new_delta,
+                   'CLV_LAST_UPDATE': timestamp_label}
+        if open_line is not None and not r[col_idx['CLV_OPEN_LINE']]:
+            updates['CLV_OPEN_LINE'] = f"{open_line:g}"
+        for col, value in updates.items():
+            if r[col_idx[col]] != value:
+                edits.append({'range': rowcol_to_a1(n, col_idx[col]+1), 'values': [[value]]})
+    if edits:
+        if ws.col_count < len(headers):
+            ws.resize(cols=len(headers))
+        if ws.get_all_values() != values:
+            raise RuntimeError('Daily picks changed during CLV refresh; retry the run')
+        ws.batch_update(edits, value_input_option='RAW')
         print("  🔁 CLV latest-line tracker refreshed for today's existing picks.")
 
 def load_boxscore_cache(sheet_name="Boxscore_Cache"):
     try:
         ws = wb.worksheet(sheet_name)
-        rows = ws.get_all_records()
-    except Exception:
+    except gspread.exceptions.WorksheetNotFound:
         return {}, set()
+    rows = ws.get_all_records()
     cache = {}
     cached_game_ids = set()
     for row in rows:
@@ -533,35 +536,18 @@ def append_upload(sheet_name, df):
             ws = wb.worksheet(sheet_name)
         except gspread.exceptions.WorksheetNotFound:
             ws = wb.add_worksheet(title=sheet_name, rows=5000, cols=30)
-            ws.update([df.columns.tolist()])
-
-        existing = ws.get_all_values()
-        needed_cols = len(set((existing[0] if existing else []) + df.columns.tolist()))
-        if ws.col_count < needed_cols:
-            ws.resize(cols=needed_cols)
-        cleaned = [[clean_cell(v) for v in row] for row in df.values.tolist()]
-
-        if len(existing) <= 1:
-            ws.update([df.columns.tolist()] + cleaned)
-        else:
-            headers = existing[0]
-            all_headers = headers + [c for c in df.columns.tolist() if c not in headers]
-            df_aligned = df.copy()
-            for col in all_headers:
-                if col not in df_aligned.columns:
-                    df_aligned[col] = ""
-            df_aligned = df_aligned[all_headers]
-            cleaned = [[clean_cell(v) for v in row] for row in df_aligned.values.tolist()]
-            if all_headers != headers:
-                final_rows = [all_headers]
-                for row in existing[1:]:
-                    row_map = {headers[i]: row[i] for i in range(min(len(headers), len(row)))}
-                    final_rows.append([row_map.get(h, "") for h in all_headers])
-                final_rows.extend(cleaned)
-                ws.clear()
-                ws.update(final_rows, value_input_option='RAW')
-            else:
-                ws.append_rows(cleaned, value_input_option='RAW')
+        headers = ws.row_values(1)
+        if len(set(headers)) != len(headers) or not df.columns.is_unique:
+            raise ValueError(f'{sheet_name}: duplicate columns')
+        all_headers = headers + [c for c in df.columns if c not in headers]
+        if ws.col_count < len(all_headers):
+            ws.resize(cols=len(all_headers))
+        if all_headers != headers:
+            ws.update(range_name=rowcol_to_a1(1, len(headers)+1),
+                      values=[all_headers[len(headers):]], value_input_option='RAW')
+        aligned = df.reindex(columns=all_headers, fill_value='')
+        cleaned = [[clean_cell(v) for v in row] for row in aligned.values.tolist()]
+        ws.append_rows(cleaned, value_input_option='RAW')
 
         print(f"✅ Appended {len(df)} rows to '{sheet_name}'")
         try:
@@ -570,6 +556,7 @@ def append_upload(sheet_name, df):
             pass
     except Exception as e:
         print(f"❌ FAILED append '{sheet_name}': {e}")
+        raise
 
 # ═══════════════════════════════════════════════
 # 🏒 NHL API HELPERS

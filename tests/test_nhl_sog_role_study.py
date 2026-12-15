@@ -77,6 +77,21 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(summary[1]['FALSE_NEGATIVE'],1)
         self.assertTrue(all(not x['RECOMMENDATION_ALLOWED'] for x in details+summary))
 
+    def test_matching_final_skips_fetch_and_failed_refresh_keeps_evidence(self):
+        book,p,s,r=fixture()
+        rows=capture(book,[p],s,r,NOW,'first')
+        now=NOW+timedelta(days=1)
+        prior,_=report(rows,now,Mock(return_value=box()))
+        prior[0].pop('TEAM')
+        prior[0].pop('GAME_START')
+        fetch=Mock(return_value=None)
+        details,_=report(rows,now,fetch,prior)
+        fetch.assert_not_called()
+        self.assertTrue(details[0]['ACTUAL_REUSED'])
+        again,_=report(rows,now,fetch,prior,refresh_cache=True)
+        self.assertEqual(fetch.call_count,1)
+        self.assertEqual(again[0]['FINAL_SOG'],prior[0]['FINAL_SOG'])
+
     def test_future_role_and_duplicate_role_not_used(self):
         book,p,s,r=fixture()
         book.sheets['Free_Role_History'].rows[0]['OBSERVED_AT']=(NOW+timedelta(minutes=1)).isoformat()

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: nhl-grader-sheet-writer
+  group: nhl-engine-sheet-writer
   cancel-in-progress: false
 
 jobs:

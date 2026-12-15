@@ -726,9 +726,6 @@ for idx, pick in ungraded.iterrows():
         continue
 
     line_val = safe_float(line)
-    if line_val is None and prop_type in {'PTS', 'G', 'A', 'PPP'}:
-        line_val = 0.5
-        print(f"   ℹ️ {player} ({date}) — missing line for {prop_type}, defaulting to 0.5")
 
     sheet_row = int(idx) + 2
     box = official_stats(pick)
@@ -789,7 +786,9 @@ for idx, pick in ungraded.iterrows():
 if updates:
     print(f"\n📤 Writing {len(updates)} cell updates to Google Sheets...")
     cells = [{'range': u['range'], 'values': [[u['value']]]} for u in updates]
-    ws.batch_update(cells)
+    if ws.get_all_values() != all_rows:
+        raise RuntimeError('Daily picks changed during grading; retry before writing grades')
+    ws.batch_update(cells, value_input_option='RAW')
     print("✅ Sheet updated!")
 else:
     print("\n⚠️ No updates to write.")
