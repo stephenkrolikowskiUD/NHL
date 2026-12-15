@@ -23,17 +23,17 @@ class IceTests(unittest.TestCase):
         self.assertAlmostEqual(results[0]['SHADOW_NET_UNITS'], 100/110)
         def fail(gid):
             raise requests.Timeout('test')
-        again, _ = report(rows, now, fail, cache)
+        again, _ = report(rows, now, fail, cache, refresh_cache=True)
         self.assertEqual(again[0]['FINAL_SOG'], 4)
         self.assertTrue(again[0]['FINAL_BOX_REUSED'])
         self.assertEqual(again[0]['FETCH_ERROR'], 'Timeout')
         wrong = self.final_box(); wrong['id'] = 999
-        mismatch, _ = report(rows, now, lambda gid: wrong, cache)
+        mismatch, _ = report(rows, now, lambda gid: wrong, cache, refresh_cache=True)
         self.assertEqual(mismatch[0]['ACTUAL_STATUS'], 'GAME_MISMATCH')
         self.assertEqual(mismatch[0]['SHADOW_NET_UNITS'], '')
         # Fresh final corrections replace the cached actuals.
         corrected = self.final_box(); corrected['playerByGameStats']['homeTeam']['forwards'][0]['sog'] = 1
-        changed, _ = report(rows, now, lambda gid: corrected, cache)
+        changed, _ = report(rows, now, lambda gid: corrected, cache, refresh_cache=True)
         self.assertEqual(changed[0]['SHADOW_NET_UNITS'], -1)
         self.assertFalse(changed[0]['FINAL_BOX_REUSED'])
 
@@ -42,6 +42,39 @@ class IceTests(unittest.TestCase):
             results, _ = report(self.capture(), datetime(2026,12,9,22,tzinfo=timezone.utc), fetch)
         fetch.assert_not_called()
         self.assertEqual(results[0]['ACTUAL_STATUS'], 'NOT_STARTED')
+
+    def test_final_cache_needs_no_network(self):
+        now = datetime(2026,12,10,12,tzinfo=timezone.utc)
+        cache = {'1': {'box': self.final_box(), 'checked_at': now.isoformat()}}
+        with patch('nhl_sog_challenger.fetch_box') as fetch:
+            results, _ = report(self.capture(), now, fetch, cache)
+        fetch.assert_not_called()
+        self.assertTrue(results[0]['FINAL_BOX_REUSED'])
+        self.assertEqual(results[0]['FINAL_SOG'], 4)
+
+    def test_retry_after_and_stop_on_persistent_429(self):
+        response = requests.Response(); response.status_code = 429
+        response.headers['Retry-After'] = '25'
+        error = requests.HTTPError(response=response)
+        with patch('nhl_sog_challenger.fetch_box', side_effect=[error, self.final_box()]):
+            with patch('nhl_sog_challenger.time.sleep') as sleep:
+                fetch_final_input('1')
+                sleep.assert_called_once_with(25)
+        rows = self.capture(); extra = copy.deepcopy(rows[0])
+        p = json.loads(extra['INPUTS_JSON']); p['game_id'] = '2'; extra['INPUTS_JSON'] = json.dumps(p); extra['SAMPLE_KEY'] = '2|123'
+        with patch('nhl_sog_challenger.fetch_box', side_effect=error) as fetch:
+            results, _ = report(rows+[extra], datetime(2026,12,10,12,tzinfo=timezone.utc), fetch)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(results[1]['FETCH_ERROR'], 'DEFERRED_RATE_LIMIT')
+
+    def test_long_retry_after_does_not_retry_early(self):
+        response = requests.Response(); response.status_code = 429
+        response.headers['Retry-After'] = '600'
+        with patch('nhl_sog_challenger.fetch_box', side_effect=requests.HTTPError(response=response)) as fetch:
+            with patch('nhl_sog_challenger.time.sleep') as sleep:
+                with self.assertRaises(requests.HTTPError): fetch_final_input('1')
+        self.assertEqual(fetch.call_count, 1)
+        sleep.assert_not_called()
 
     def test_retry_then_success(self):
         with patch('nhl_sog_challenger.fetch_box', side_effect=[requests.Timeout(), self.final_box()]) as fetch:

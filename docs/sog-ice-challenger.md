@@ -40,6 +40,21 @@ after it finishes. No new credentials or live-ranking changes are required.
 
 ### Final-box grading reliability
 
+Rate-limit update: ordinary reports now reuse validated final boxes BEFORE any
+network request. Unresolved games are processed oldest first, with at most 24 new
+game requests per run and two-second spacing between games. Retries use exponential
+delays (10/20 seconds for 429, 1/2 seconds for other transient failures), honor
+numeric or HTTP-date Retry-After, and stop without retrying early when the requested
+wait exceeds 60 seconds. A persistent 429 stops remaining new requests for the run;
+those rows explicitly say DEFERRED_RATE_LIMIT. Cached finals still grade normally.
+Later grader runs resume the remaining backlog without refetching resolved games.
+
+The study now runs before the other grader workflow's box-score consumers, with
+continue-on-error so observation failures cannot block normal grading. This reduces
+within-workflow competition; it is not a global API limiter across all workflows.
+Set NHL_SOG_REFRESH_FINALS=1 only for an intentional final-stat correction refresh;
+normal cache-first runs do not automatically discover later official corrections.
+
 Transient HTTP/JSON failures receive three bounded attempts. Results distinguish
 NOT_STARTED from fetch failures and retain per-game error type/HTTP status. A
 report with fetch errors is DEGRADED rather than silently READY.

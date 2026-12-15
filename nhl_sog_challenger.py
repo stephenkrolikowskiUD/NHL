@@ -2,6 +2,7 @@
 import json
 import os
 import time
+from email.utils import parsedate_to_datetime
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from statistics import mean, pstdev
@@ -28,10 +29,26 @@ def fetch_final_input(gid):
             if not isinstance(box, dict):
                 raise ValueError('Box score response is not an object')
             return box
-        except (requests.RequestException, ValueError):
+        except (requests.RequestException, ValueError) as error:
             if attempt == 2:
                 raise
-            time.sleep(attempt+1)
+            response = getattr(error, 'response', None)
+            code = getattr(response, 'status_code', None)
+            if code and code not in (429, 500, 502, 503, 504):
+                raise
+            delay = 10 * 2**attempt if code == 429 else 2**attempt
+            header = response.headers.get('Retry-After') if response is not None else None
+            if header:
+                try:
+                    delay = max(delay, float(header))
+                except ValueError:
+                    try:
+                        delay = max(delay, (parsedate_to_datetime(header)-datetime.now(timezone.utc)).total_seconds())
+                    except (ValueError, TypeError):
+                        pass
+            if delay > 60:
+                raise  # Do not retry sooner than a long server-requested cooldown.
+            time.sleep(delay)
 
 
 def quote_time(value):
@@ -167,7 +184,7 @@ def capture(book, props, roster, logs, schedule, now, season, run_id, kind=2):
     write_rows(book, 'SOG_Ice_V2_Capture_Status', [status], list(status))
 
 
-def report(captures, now, fetch=fetch_final_input, final_boxes=None):
+def report(captures, now, fetch=fetch_final_input, final_boxes=None, refresh_cache=False):
     final_boxes = final_boxes if final_boxes is not None else {}
     selected = {}
     for row in sorted(captures, key=lambda r: r['CAPTURED_AT']):
@@ -179,14 +196,30 @@ def report(captures, now, fetch=fetch_final_input, final_boxes=None):
             continue
         selected.setdefault(row['SAMPLE_KEY'], (row, p))
     results, boxes, fetch_errors = [], {}, {}
-    for row, p in selected.values():
+    cached_games = set()
+    requests_made = 0
+    rate_limited = False
+    # Oldest unresolved games get the first requests; resolved finals need none.
+    for row, p in sorted(selected.values(), key=lambda pair: pair[1]['start']):
         gid = p['game_id']
         if instant(p['start']) <= now and gid not in boxes:
             try:
-                if len(boxes) >= 64:
+                cache = final_boxes.get(gid)
+                usable = (cache and result_for(p, cache['box'])['ACTUAL_STATUS']
+                          in ('PLAYED', 'ZERO_ICE_TIME', 'NOT_LISTED_UNKNOWN'))
+                if usable and not refresh_cache:
+                    boxes[gid] = cache['box']
+                    cached_games.add(gid)
+                elif rate_limited:
+                    fetch_errors[gid] = 'DEFERRED_RATE_LIMIT'
+                    boxes[gid] = None
+                elif requests_made >= 24:
                     fetch_errors[gid] = 'FETCH_LIMIT'
                     boxes[gid] = None
                 else:
+                    if requests_made and fetch is fetch_final_input:
+                        time.sleep(2)
+                    requests_made += 1
                     boxes[gid] = fetch(gid)
                     if not isinstance(boxes[gid], dict):
                         fetch_errors[gid] = 'EMPTY_OR_INVALID_RESPONSE'
@@ -194,7 +227,8 @@ def report(captures, now, fetch=fetch_final_input, final_boxes=None):
                 boxes[gid] = None
                 code = getattr(getattr(error, 'response', None), 'status_code', None)
                 fetch_errors[gid] = type(error).__name__ + (':'+str(code) if code else '')
-        reused = False
+                rate_limited = rate_limited or code == 429
+        reused = gid in cached_games
         if instant(p['start']) > now:
             actual = dict(ACTUAL_STATUS='NOT_STARTED', FINAL_SOG='', FINAL_TOI_MIN='',
                           SHADOW_RESULT='PENDING', TOI_CHANGE_FROM_RECENT='')
@@ -259,7 +293,8 @@ def main():
     try:
         final_boxes = {str(r['GAME_ID']): {'box': json.loads(r['BOX_JSON']), 'checked_at': r['CHECKED_AT']}
                        for r in read_rows(book, CACHE)}
-        results, summary = report(read_rows(book, HISTORY), now, final_boxes=final_boxes)
+        results, summary = report(read_rows(book, HISTORY), now, final_boxes=final_boxes,
+                                  refresh_cache=os.getenv('NHL_SOG_REFRESH_FINALS', '') == '1')
         if final_boxes:
             cache_rows = [dict(GAME_ID=gid, CHECKED_AT=value['checked_at'], BOX_JSON=json.dumps(value['box']),
                                MODE=MODE, RECOMMENDATION_ALLOWED=False) for gid, value in final_boxes.items()]

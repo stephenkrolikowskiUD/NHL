@@ -30,6 +30,10 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pandas numpy requests pytz gspread google-auth
 
+      - name: Grade observation-only SOG backlog before other API consumers
+        continue-on-error: true
+        run: python nhl_sog_challenger.py
+
       - name: Correct reviewed Eichel shot count without changing grades
         continue-on-error: true
         run: python nhl_sog_tracking.py --correct-eichel
@@ -48,7 +52,3 @@ jobs:
       - name: Evaluate prospective SOG role study
         if: ${{ !cancelled() }}
         run: python nhl_sog_role_study.py
-
-      - name: Evaluate observation-only SOG ice-time challenger
-        if: ${{ !cancelled() }}
-        run: python nhl_sog_challenger.py
