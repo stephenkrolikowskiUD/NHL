@@ -148,7 +148,7 @@ function getSampleFlags(name,isG){
 }
 function riskBadges(name,isG,{showLimited=true}={}){
   const f=getSampleFlags(name,isG);const out=[];
-  if(f.returning)out.push(`<span class="risk-badge risk-returning">⚠️ RETURNING</span>`);
+  if(f.returning)out.push(`<span class="risk-badge risk-returning">RECENT PRODUCTION DIP</span>`);
   if(showLimited&&f.limited)out.push(`<span class="risk-badge risk-limited">⚠️ LIMITED SAMPLE</span>`);
   return out.join("");
 }
@@ -282,11 +282,16 @@ function workloadLogs(name,logs,isG=false){
   return row.WORKLOAD_POLICY==='workload-stability-v2'&&row.WORKLOAD_STATUS==='STABLE'&&/^\d{4}-\d{2}-\d{2}$/.test(since)
     ?logs.filter(g=>String(g.GAME_DATE||g.game_date||'').slice(0,10)>=since):logs;
 }
-function workloadAllowsSide(name,side,isG=false){
-  if(!['UNDER','FADE'].includes(String(side).toUpperCase()))return true;
+function workloadAllowsSide(name,side,isG=false,metric=''){
   const row=workloadRow(name,isG),stamp=Date.parse(row.WORKLOAD_CHECKED_AT),age=Date.now()-stamp;
   const day=typeof activeSlateDate==='function'?activeSlateDate():easternTodayISO();
-  return row.WORKLOAD_POLICY==='workload-stability-v2'&&row.WORKLOAD_STATUS==='STABLE'&&row.WORKLOAD_DATE===day&&Number.isFinite(age)&&age>=0&&age<=6*3600000&&Date.parse(row.WORKLOAD_VALID_UNTIL)>Date.now();
+  if(row.WORKLOAD_POLICY!=='workload-stability-v2'||row.WORKLOAD_DATE!==day||
+     !isTruthyFlag(row.WORKLOAD_HISTORY_OK)||!['STABLE','UNKNOWN'].includes(row.WORKLOAD_STATUS))return false;
+  if(isG&&!isTruthyFlag(row.LIVE_START_CONFIRMED))return false;
+  const lower=['UNDER','FADE'].includes(String(side).toUpperCase());
+  if(!lower&&metric!=='PPP')return true;
+  if(!lower&&!isTruthyFlag(row.LIVE_PP_CONFIRMED))return false;
+  return row.WORKLOAD_STATUS==='STABLE'&&Number.isFinite(age)&&age>=0&&age<=6*3600000&&Date.parse(row.WORKLOAD_VALID_UNTIL)>Date.now();
 }
 function workloadResearchHTML(){
   const rows=(st.props||[]).filter(p=>{
@@ -317,9 +322,9 @@ function getBestBets(){
     else if(oE!==null){lean="OVER";edge=oE;odds=overO;ip=oIP;hitRate=hr.overRate}else{lean="UNDER";edge=uE;odds=underO;ip=uIP;hitRate=hr.underRate}
     if(edge===null)continue;
     const pT=getTonightPlayerRow(name,false)||getTonightPlayerRow(name,true)||{};const flags=getSampleFlags(name,isG);
-    if(!workloadAllowsSide(name,lean,isG))continue;
+    if(!workloadAllowsSide(name,lean,isG,metric))continue;
     bets.push({name,metric,line,lean,edge,odds,impliedProb:ip,hitRate,hits:lean==="OVER"?hr.over:hr.under,total:hr.nonPush,team:pT.team_abbr||"",opp:pT.opp_abbr_tonight||"",goalie:pT.opp_goalie_name||"",goalieStatus:pT.opp_goalie_status||"",starterStatus:pT.starter_status||"",moneyline:pT.MONEYLINE||"",gameTotal:pT.GAME_TOTAL||"",impliedTotal:pT.IMPLIED_TOTAL||"",dkLine:p.DK_LINE,overOdds:p.OVER_ODDS,underOdds:p.UNDER_ODDS,prop:p,isG,teamSlot:`${pT.team_abbr||""}${isG?":G":":S"}`,returning:flags.returning,limitedSample:flags.limited});
-  }bets.sort((a,b)=>(a.returning===b.returning?b.edge-a.edge:(a.returning?1:-1)));return bets;}).filter(b=>workloadAllowsSide(b.name,b.lean,b.isG));
+  }bets.sort((a,b)=>(a.returning===b.returning?b.edge-a.edge:(a.returning?1:-1)));return bets;}).filter(b=>workloadAllowsSide(b.name,b.lean,b.isG,b.metric));
 }
 
 // ═══ SMART SLIPS ═══
@@ -869,7 +874,7 @@ function render(){
     }else if(st.picksView==="picks"){
       const latestDate=getLatestPickDate();
       const latestRun=getLatestPickRun();
-    const todayPicks=st.picks.filter(p=>normalizeDate(p.DATE||p.date)===latestDate&&toNum(p.RUN_NUMBER||p.run_number||0)===latestRun&&workloadAllowsSide(p.player,p.lean,['SV','GA','G_W'].includes(p.prop_type)));
+    const todayPicks=st.picks.filter(p=>normalizeDate(p.DATE||p.date)===latestDate&&toNum(p.RUN_NUMBER||p.run_number||0)===latestRun&&workloadAllowsSide(p.player,p.lean,['SV','GA','G_W'].includes(p.prop_type),p.prop_type));
       const pickGuard=st.pickGuard;
       if(!todayPicks.length)picksHTML=picksIntro+renderPickGuard(pickGuard)+`<div class="no-data" style="padding:40px;text-align:center">No AI picks today.</div>`;
       else{const smash=todayPicks.filter(p=>normalizeConfidence(p.confidence)==="SMASH").length;const hits=todayPicks.filter(p=>{const h=(p.HIT||"").toString().toUpperCase();return h==="YES"||h==="TRUE"}).length;const miss=todayPicks.filter(p=>{const h=(p.HIT||"").toString().toUpperCase();return h==="NO"||h==="FALSE"}).length;const tracked=hits+miss;
@@ -926,7 +931,7 @@ function render(){
       let lt="";board.forEach((p,i)=>{const tier=getTier(p.projUD,p.pos==="G");const d=st.drafted.has(p.name);const tc=tier.label!==lt;lt=tier.label;
         let tags=[];if(p.isSmash)tags.push(`<span class="draft-tag" style="background:#22c55e22;color:#22c55e">SMASH</span>`);
         if(!p.isGoalie){if(p.sPPP>=0.5)tags.push(`<span class="draft-tag" style="background:#f5972622;color:#f59726">⚡ PP</span>`);if(p.sSOG>=3)tags.push(`<span class="draft-tag" style="background:#ef444422;color:#ef4444">🎯 SHOTS</span>`)}
-        if(p.returning)tags.push(`<span class="draft-tag" style="background:#f59e0b22;color:#fbbf24">⚠️ RETURNING</span>`);
+        if(p.returning)tags.push(`<span class="draft-tag" style="background:#f59e0b22;color:#fbbf24">RECENT PRODUCTION DIP</span>`);
         if(p.limitedSample)tags.push(`<span class="draft-tag" style="background:#64748b22;color:#cbd5e1">⚠️ LIMITED SAMPLE</span>`);
         const l5v=parseFloat(p.l5UD),projv=parseFloat(p.projUD);if(l5v>projv*1.15)tags.push(`<span class="draft-tag" style="background:#22c55e22;color:#22c55e">📈 HOT</span>`);
         (stackTags.get(normalizePlayerName(p.name))||new Set()).forEach(tag=>{const clr=tag.includes("CORRELATED")?"#60a5fa":tag.includes("HIGH TOTAL")?"#fbbf24":"#34d399";tags.push(`<span class="draft-tag" style="background:${clr}22;color:${clr}">${tag}</span>`);});

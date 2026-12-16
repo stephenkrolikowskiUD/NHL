@@ -64,7 +64,7 @@ class FreeRoleTests(unittest.TestCase):
     def test_numeric_selection_has_single_pass_consensus_metadata(self):
         tree = ast.parse(Path('NHLEngine5-4.py').read_text())
         payloads = [node for node in ast.walk(tree) if isinstance(node, ast.Dict)
-                    and any(isinstance(k, ast.Constant) and k.value == 'SELECTION_POLICY' for k in node.keys)]
+                    and any(isinstance(k, ast.Constant) and k.value == 'CONSENSUS_COUNT' for k in node.keys)]
         self.assertEqual(len(payloads), 1)
         values = {k.value: v for k, v in zip(payloads[0].keys, payloads[0].values) if isinstance(k, ast.Constant)}
         self.assertEqual(ast.literal_eval(values['CONSENSUS_COUNT']), 1)

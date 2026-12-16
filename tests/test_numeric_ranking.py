@@ -16,7 +16,8 @@ class NumericRankingTests(unittest.TestCase):
                        'QUOTE_TIME': '2026-11-30T14:55:00Z',
                        'LAST_UPDATED': '2026-11-30 09:55 AM EST'} for p in ['Alpha', 'Beta']]
         self.logs = [{'player_name': p, 'game_date': f'2026-11-{d:02}',
-                      'SEASON_ID': '20262027', 'GAME_TYPE': 2, 'SOG': value}
+                      'SEASON_ID': '20262027', 'GAME_TYPE': 2, 'SOG': value,
+                      'TOI': '18:00', 'team_abbr': 'BOS'}
                      for p, value in [('Alpha', 4), ('Beta', 1)] for d in range(1, 11)]
         self.starts = {'BOS': '2026-11-30T23:00:00Z'}
 
@@ -67,10 +68,16 @@ class NumericRankingTests(unittest.TestCase):
         self.assertEqual(self.rank(), [])
 
     def test_price_changes_cannot_relabel_existing_estimate(self):
+        for log in self.logs:
+            log['SOG'] = 4
         rows = self.rank()
         self.props[0]['OVER_ODDS'] = -200
         kept = eligible_market_picks(rows, self.props, self.roster, self.starts, self.now)
         self.assertEqual([r['player'] for r in kept], ['Beta'])
+
+    def test_ambiguous_name_does_not_mix_players(self):
+        self.roster.append(dict(self.roster[0], team_abbr='NYR'))
+        self.assertEqual([r['player'] for r in self.rank()], ['Beta'])
 
     def test_best_price_requires_its_own_book_time(self):
         prop = self.props[0]
@@ -102,7 +109,9 @@ class NumericRankingTests(unittest.TestCase):
         self.assertEqual(prop.BEST_UNDER_QUOTE_TIME, raw[0]['QUOTE_TIME'])
 
     def test_caps_are_maximums_after_ranking(self):
-        rows = [{'rank': i+1, 'prop_type': m} for i, m in enumerate(['SOG']*5+['SV']*5+['PTS']*5+['G']*5)]
+        rows = [{'rank': i+1, 'prop_type': m, 'lean': 'OVER', 'WORKLOAD_STATUS': 'UNKNOWN',
+                 'RECOMMENDATION_STATUS': 'ELIGIBLE', 'WORKLOAD_HISTORY_OK': True,
+                 'LIVE_START_CONFIRMED': True} for i, m in enumerate(['SOG']*5+['SV']*5+['PTS']*5+['G']*5)]
         selected = cap_ranked_candidates(rows)
         self.assertEqual(len(selected), 10)
         self.assertEqual(sum(r['prop_type'] == 'SV' for r in selected), 3)
@@ -126,6 +135,7 @@ class NumericRankingTests(unittest.TestCase):
         exec(compile(ast.parse(block), '<selection>', 'exec'), env)
         self.assertEqual(len(env['daily_picks']), 1)
         self.assertEqual(env['daily_picks'][0]['lean'], 'OVER')
+        self.assertEqual(env['daily_picks'][0]['SELECTION_POLICY'], 'nhl-live-workload-quality-v3')
         research = [r for r in env['candidates'] if r.get('RECOMMENDATION_STATUS') == 'RESEARCH_ONLY']
         self.assertEqual(len(research), 1)
         self.assertEqual(research[0]['lean'], 'UNDER')
@@ -134,6 +144,10 @@ class NumericRankingTests(unittest.TestCase):
         exec(compile(ast.parse(block), '<rerun>', 'exec'), env)
         self.assertEqual(env['daily_picks'], [])
         self.assertEqual([p['player'] for p in env['current_board']], ['Alpha'])
+        self.roster[0]['RETURNING'] = True
+        exec(compile(ast.parse(block), '<no qualifying picks>', 'exec'), env)
+        self.assertEqual(env['current_board'], [])
+        self.assertEqual(env['daily_picks'], [])
 
 
 if __name__ == '__main__':

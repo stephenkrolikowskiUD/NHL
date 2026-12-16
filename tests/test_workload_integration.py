@@ -1,6 +1,6 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import unittest
-from nhl_research import workload_context, rank_market_candidates, cap_ranked_candidates
+from nhl_research import eligible_market_picks, rank_market_candidates, cap_ranked_candidates
 
 
 class NHLWorkloadIntegration(unittest.TestCase):
@@ -27,6 +27,59 @@ class NHLWorkloadIntegration(unittest.TestCase):
         self.assertEqual(rows[0]['WORKLOAD_STATUS'], 'CHANGING')
         self.assertEqual(rows[0]['RECOMMENDATION_STATUS'], 'RESEARCH_ONLY')
         self.assertEqual(cap_ranked_candidates(rows), [])
+
+    def test_over_needs_measured_history_but_not_a_paid_feed(self):
+        self.player.pop('LINEUP_VERIFIED')
+        for log in self.logs:
+            log['SOG'] = 4
+        self.logs = self.logs[:8]
+        row, = cap_ranked_candidates(self.candidates())
+        self.assertEqual(row['WORKLOAD_STATUS'], 'UNKNOWN')
+        self.assertIn('current role unverified', row['rationale'])
+        self.logs[-1]['TOI'] = ''
+        self.assertEqual(cap_ranked_candidates(self.candidates()), [])
+        self.logs.pop()
+        self.assertEqual(cap_ranked_candidates(self.candidates()), [])
+
+    def test_changing_workload_holds_over_without_flipping_or_using_cap(self):
+        for log in self.logs:
+            log['SOG'] = 4
+        eligible, = self.candidates()
+        for log in self.logs[-3:]:
+            log['TOI'] = '24:00'
+        held, = self.candidates()
+        self.assertEqual(held['lean'], 'OVER')
+        self.assertEqual(held['RECOMMENDATION_STATUS'], 'RESEARCH_ONLY')
+        self.assertEqual(held['MODEL_EV_PCT'], eligible['MODEL_EV_PCT'])
+        self.assertEqual(eligible_market_picks([held], self.props, [self.player], self.starts, self.now), [])
+        kept = cap_ranked_candidates([held, dict(eligible, rank=2, player='Other')])
+        self.assertEqual([(r['player'], r['rank']) for r in kept], [('Other', 1)])
+
+    def test_power_play_over_requires_verified_active_unit_through_publication(self):
+        self.props[0].update(METRIC='PPP', DK_LINE=.5)
+        for log in self.logs:
+            log['PPP'] = 1
+        self.player['LINEUP_VALID_UNTIL'] = (self.now + timedelta(minutes=5)).isoformat()
+        picks = cap_ranked_candidates(self.candidates())
+        self.assertEqual(len(picks), 1)
+        self.assertEqual(eligible_market_picks(picks, self.props, [self.player], self.starts,
+                                               self.now + timedelta(minutes=6)), [])
+        self.player['PP_UNIT'] = 'NONE'
+        for log in self.logs:
+            log['PP_UNIT'] = 'NONE'
+        self.assertEqual(self.candidates()[0]['WORKLOAD_STATUS'], 'STABLE')
+        self.assertEqual(cap_ranked_candidates(self.candidates()), [])
+
+    def test_goalie_saves_require_confirmed_start(self):
+        self.player['player_type'] = 'goalie'
+        self.props[0].update(METRIC='SV', DK_LINE=24.5)
+        for log in self.logs:
+            log.update(SV=28, TOI='60:00')
+        for status in ('roster', 'projected', 'probable', ''):
+            self.player['starter_status'] = status
+            self.assertEqual(cap_ranked_candidates(self.candidates()), [])
+        self.player['starter_status'] = 'confirmed'
+        self.assertEqual(len(cap_ranked_candidates(self.candidates())), 1)
 
     def test_unknown_teammates_and_pp_history_fail_closed(self):
         self.player.pop('TEAMMATE_CONTEXT_VERIFIED')

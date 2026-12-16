@@ -121,7 +121,7 @@ function rrCurrentMarkets(scope='current'){
 function rrOpenLeg(leg){return rrLegStatus(leg)==='Open'}
 function rrLegStatus(leg){
   if(leg.date!==easternTodayISO())return 'Previous slate';
-  if(!workloadAllowsSide(leg.player,leg.lean,leg.isG))return 'Research only: workload changing or unverified';
+  if(!workloadAllowsSide(leg.player,leg.lean,leg.isG,leg.metric))return 'Research only: workload or role check not met';
   if(!Number.isFinite(leg.start))return 'Start unverified';
   if(leg.start<=Date.now())return 'Started / locked';
   return rrFreshQuote(leg.capturedAt)?'Open':'Price stale or unverified';

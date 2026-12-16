@@ -714,7 +714,7 @@ def get_game_goalie_map(game):
             ("startingGoalie", "confirmed"),
             ("starterGoalie", "confirmed"),
             ("startingGoalies", "confirmed"),
-            ("goalie", "confirmed"),
+            ("goalie", "projected"),
             ("probableGoalie", "probable"),
             ("projectedGoalie", "projected"),
             ("goalies", "projected"),
@@ -1789,7 +1789,7 @@ eligible = eligible_market_picks(selected, all_props, roster, team_start_times, 
 current_board = []
 for pk in eligible:
     current_board.append({
-        **pk, 'SELECTION_POLICY': 'nhl-numeric-workload-gated-v2',
+        **pk,
         'RUN_ID': runlog.run_id,
         'GAME_DATE': TODAY, 'DATE': TODAY, 'SEASON_ID': CURRENT_SEASON,
         'COMMENCE_TIME': team_start_times.get(pk['team'], ''),
@@ -1808,7 +1808,9 @@ for pk in eligible:
     if pick_key not in seen_pick_keys:
         seen_pick_keys.add(pick_key)
         daily_picks.append(current_board[-1].copy())
-print(f'Numerical research: {len(candidates)} eligible positive-estimate sides; {len(daily_picks)} new selections.')
+from collections import Counter
+holds = Counter(p['QUALITY_HOLD'] for p in candidates if p.get('QUALITY_HOLD'))
+print(f'Numerical research: {len(candidates)} positive estimates; {len(current_board)} current picks; {len(daily_picks)} new selections. Quality holds: {dict(holds)}')
 
 # ═══════════════════════════════════════════════
 # 📤 STEP 9: UPLOAD TO GOOGLE SHEETS
@@ -1823,7 +1825,7 @@ safe_upload("Tonights_Goalies", goalie_tonight)
 safe_upload("Goalie_Game_Logs", goalie_logs)
 safe_upload("Goalie_Home_Away", goalie_splits)
 safe_upload("DK_Player_Props", all_props)
-safe_upload('Under_Research', [p for p in candidates if p.get('RECOMMENDATION_STATUS') == 'RESEARCH_ONLY'])
+safe_upload('Under_Research', [p for p in candidates if p['lean'] == 'UNDER' and p.get('RECOMMENDATION_STATUS') == 'RESEARCH_ONLY'])
 safe_upload("All_Books_Props", df_all_books.to_dict('records') if not df_all_books.empty else [])
 if new_boxscore_cache_rows:
     append_upload("Boxscore_Cache", pd.DataFrame(new_boxscore_cache_rows))

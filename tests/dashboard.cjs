@@ -66,7 +66,8 @@ assert.equal(run("currentSnapshot([{...snapshotRow,QUOTE_TIME:'2000-01-01T00:00:
   assert.equal(run('st.gTonight.length'),1);assert.match(run('st.refreshError'),/Refresh failed/);assert.equal(run('st.refreshing'),false);
   run(`fetchSheet=async name=>name==='Slate_Status'?[{SLATE_DATE:easternTodayISO(),GAME_COUNT:0}]:fixture[name]||[]`);await refresh();
   assert.equal(run('st.tonight.length'),0);assert.equal(run('st.gTonight.length'),0);assert.equal(run('st.props.length'),0);
-  run(`st.tonight=[{player_name:"Test Player",team_abbr:"BOS",opp_abbr_tonight:"NYR",SLATE_DATE:easternTodayISO(),COMMENCE_TIME:new Date(Date.now()+3600000).toISOString()}];st.gTonight=[];
+  run(`st.tonight=[{player_name:"Test Player",team_abbr:"BOS",opp_abbr_tonight:"NYR",SLATE_DATE:easternTodayISO(),COMMENCE_TIME:new Date(Date.now()+3600000).toISOString(),
+    WORKLOAD_DATE:easternTodayISO(),WORKLOAD_STATUS:'UNKNOWN',WORKLOAD_POLICY:'workload-stability-v2',WORKLOAD_HISTORY_OK:true}];st.gTonight=[];
     st.gameLogs=[1,2,3].map((n)=>({player_name:"Test Player",player_id:1,game_date:easternTodayISO(),SEASON_ID:rrSeason(),GAME_TYPE:2,PTS:n,TOI:'20:30'}));
     st.gameLogs.push({player_name:"Test Player",game_date:'2026-03-01',GAME_TYPE:2,SEASON_ID:'20252026',PTS:100});
     st.props=[{PLAYER_NAME:"Test Player",METRIC:"PTS",DK_LINE:2,OVER_ODDS:150,UNDER_ODDS:-200,REFERENCE_BOOK:'book',QUOTE_TIME:new Date().toISOString(),LAST_UPDATED:easternTodayISO()+' 12:00'}];
@@ -78,14 +79,28 @@ assert.equal(run("currentSnapshot([{...snapshotRow,QUOTE_TIME:'2000-01-01T00:00:
   assert.equal(run("rrToi('20:30')"),20.5);
   assert.equal(run("rrCounts(st.gameLogs.slice(0,3),'PTS',2,'UNDER').pushes"),1);
   assert.equal(run('rrShortlistRows().length'),1,'unknown lower is not shortlisted');
+  assert.equal(run("workloadAllowsSide('Test Player','OVER',false,'PPP')"),false);
+  run("st.tonight[0].WORKLOAD_STATUS='CHANGING'");
+  assert.equal(run('rrShortlistRows().length'),0,'changing workload excludes both sides');
+  run("Object.assign(st.tonight[0],{WORKLOAD_STATUS:'UNKNOWN',WORKLOAD_HISTORY_OK:'FALSE'})");
+  assert.equal(run('rrShortlistRows().length'),0,'insufficient history excludes both sides');
+  run("st.tonight[0].WORKLOAD_HISTORY_OK='TRUE'");
   assert.match(run('workloadResearchHTML()'),/research only/);
   run(`Object.assign(st.tonight[0],{WORKLOAD_POLICY:'workload-stability-v2',WORKLOAD_STATUS:'STABLE',WORKLOAD_DATE:easternTodayISO(),WORKLOAD_CHECKED_AT:new Date().toISOString(),WORKLOAD_VALID_UNTIL:new Date(Date.now()+3600000).toISOString()})`);
   assert.equal(run('rrShortlistRows().length'),2,'verified stable lower remains available');
+  run("st.tonight[0].LIVE_PP_CONFIRMED=true");
+  assert.equal(run("workloadAllowsSide('Test Player','OVER',false,'PPP')"),true);
+  run("st.gTonight=[{...st.tonight[0],player_name:'Test Goalie',LIVE_START_CONFIRMED:false}]");
+  assert.equal(run("workloadAllowsSide('Test Goalie','OVER',true,'SV')"),false);
+  run("st.gTonight[0].LIVE_START_CONFIRMED=true");
+  assert.equal(run("workloadAllowsSide('Test Goalie','OVER',true,'SV')"),true);
+  run("st.gTonight=[]");
   run("st.tonight[0].WORKLOAD_BASELINE_SINCE='2026-11-15'");
   assert.equal(run("workloadLogs(st.tonight[0].player_name,[{game_date:'2026-11-01'},{game_date:'2026-11-20'}]).length"),1,'ranking excludes old role games');
   run("delete st.tonight[0].WORKLOAD_BASELINE_SINCE");
   run(`st.tonight[0].WORKLOAD_VALID_UNTIL=new Date(Date.now()-1000).toISOString()`);
   assert.equal(run('rrShortlistRows().length'),1,'expired verification fails closed');
+  assert.equal(run("workloadAllowsSide('Test Player','OVER',false,'PPP')"),false);
   run(`st.tonight[0].WORKLOAD_VALID_UNTIL=new Date(Date.now()+3600000).toISOString()`);
   run(`rrHandle('trayToggle',rrLegKey(rrShortlistRows()[0]),0,{});rrPersist()`);
   assert.equal(run('rrState().tray.length'),1);

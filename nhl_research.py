@@ -155,7 +155,10 @@ def settled_units(result, odds, book):
 def eligible_market_picks(picks, props, roster, starts, now):
     """Fail closed on invented markets, unknown players and unverified starts."""
     from datetime import datetime
-    players = {normalized_name(r.get('player_name')): r for r in roster}
+    players = {}
+    for r in roster:
+        name = normalized_name(r.get('player_name'))
+        players[name] = None if name in players else r
     result, seen = [], set()
     for pick in picks:
         player = players.get(normalized_name(pick.get('player')))
@@ -173,6 +176,16 @@ def eligible_market_picks(picks, props, roster, starts, now):
         is_goalie = player.get('player_type') == 'goalie'
         if metric not in ({'SV'} if is_goalie else {'PTS', 'G', 'SOG', 'PPP', 'HITS'}):
             continue
+        if pick.get('SELECTION_POLICY') == LIVE_POLICY:
+            if pick.get('RECOMMENDATION_STATUS') != 'ELIGIBLE' or quality_hold(pick):
+                continue
+            if side == 'UNDER' or metric == 'PPP':
+                try:
+                    expiry = datetime.fromisoformat(str(pick.get('WORKLOAD_VALID_UNTIL')))
+                    if expiry.tzinfo is None or expiry <= now:
+                        continue
+                except ValueError:
+                    continue
         candidate = {**pick, 'player': player['player_name'], 'team': team,
                      'game': f"{team} vs {player.get('opp_abbr_tonight', '')}",
                      'prop_type': metric, 'lean': side}
@@ -188,12 +201,28 @@ def eligible_market_picks(picks, props, roster, starts, now):
             continue
         seen.add(key)
         result.append({**candidate, **price, 'confidence': 'LEAN',
-                       'SELECTION_POLICY': 'nhl-exact-market-pregame-v1',
+                       'SELECTION_POLICY': LIVE_POLICY if pick.get('SELECTION_POLICY') == LIVE_POLICY else 'nhl-exact-market-pregame-v1',
                        'rank': len(result) + 1})
     return result
 
 
 NUMERIC_POLICY = 'nhl-market-prior-research-v1'
+LIVE_POLICY = 'nhl-live-workload-quality-v3'
+
+
+def quality_hold(row):
+    """Reject the candidate, never infer a positive estimate for the other side."""
+    if row.get('WORKLOAD_STATUS') not in ('STABLE', 'UNKNOWN'):
+        return 'Changing workload or return-risk flag'
+    if not flag(row.get('WORKLOAD_HISTORY_OK')):
+        return 'Need eight or more consistent same-team ice-time records'
+    if row.get('lean') == 'UNDER' and row.get('WORKLOAD_STATUS') != 'STABLE':
+        return 'Lower requires verified stable workload'
+    if row.get('prop_type') == 'SV' and not flag(row.get('LIVE_START_CONFIRMED')):
+        return 'Goalie start not confirmed'
+    if row.get('prop_type') == 'PPP' and row.get('lean') == 'OVER' and not flag(row.get('LIVE_PP_CONFIRMED')):
+        return 'Power-play over requires verified stable PP1 or PP2 assignment'
+    return ''
 
 
 def workload_context(logs, player, now, season, kind=2):
@@ -215,7 +244,13 @@ def workload_context(logs, player, now, season, kind=2):
                'teammate_uncertain': player.get('TEAMMATE_UNCERTAIN'),
                'valid_until': player.get('LINEUP_VALID_UNTIL')}
     context['source_note'] = player.get('ROLE_FEED_NOTE')
-    return assess(history, context, now.date().isoformat(), now, 'NHL')
+    workload = assess(history, context, now.date().isoformat(), now, 'NHL')
+    stable = workload['WORKLOAD_STATUS'] == 'STABLE'
+    workload['LIVE_START_CONFIRMED'] = goalie and (
+        str(player.get('starter_status', '')).lower() == 'confirmed' or
+        (stable and player.get('STARTER_STATUS') == 'STARTER'))
+    workload['LIVE_PP_CONFIRMED'] = stable and str(player.get('PP_UNIT')) in ('1', '2')
+    return workload
 
 
 def rank_market_candidates(props, roster, logs, starts, now, season, kind=2):
@@ -275,10 +310,15 @@ def rank_market_candidates(props, roster, logs, starts, now, season, kind=2):
             row.update(MODEL_POLICY=NUMERIC_POLICY, MODEL_PROBABILITY=p,
                        MODEL_EV_PCT=ev, MODEL_GAMES=n,
                        MODEL_PUSH_PROBABILITY=1-n/len(values),
-                       SELECTION_POLICY='nhl-numeric-workload-gated-v2',
+                       SELECTION_POLICY=LIVE_POLICY,
                        rationale='Market-adjusted historical estimate; unvalidated research, not a proven edge.')
-            output.append(classify(row, workloads.get(normalized_name(row['player']), {
-                'WORKLOAD_STATUS': 'UNKNOWN', 'WORKLOAD_REASON': 'Workload evidence unavailable'})))
+            row = classify(row, workloads[normalized_name(row['player'])])
+            hold = quality_hold(row)
+            if hold:
+                row.update(RECOMMENDATION_STATUS='RESEARCH_ONLY', QUALITY_HOLD=hold)
+            elif row['WORKLOAD_STATUS'] == 'UNKNOWN':
+                row['rationale'] += ' Ice-time history checked; current role unverified.'
+            output.append(row)
     output.sort(key=lambda r: (-r['MODEL_EV_PCT'], -r['MODEL_GAMES'],
                               normalized_name(r['player']), r['prop_type'], r['line'], r['lean'],
                               r['PICK_BOOK']))
@@ -295,7 +335,7 @@ def cap_ranked_candidates(candidates):
     """Existing maximums, applied after numerical ranking, never quotas."""
     counts, selected = {}, []
     for row in sorted(candidates, key=lambda r: r['rank']):
-        if row.get('lean') == 'UNDER' and (row.get('WORKLOAD_STATUS') != 'STABLE' or row.get('RECOMMENDATION_STATUS') == 'RESEARCH_ONLY'):
+        if row.get('RECOMMENDATION_STATUS') != 'ELIGIBLE' or quality_hold(row):
             continue
         metric = row['prop_type']
         if counts.get(metric, 0) >= 3:

@@ -321,8 +321,31 @@ or workload changes still block lowers. `WORKLOAD_BASELINE_SINCE` records this
 stretch (up to 13 games); engine and dashboard market rankings use it instead
 of mixing in older roles. Historical results, charts and H2H remain unchanged.
 
-Selection policy is `nhl-numeric-workload-gated-v2`; model probabilities retain
-their original research policy. Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py'`
+### Live selection quality (December 16)
+
+`nhl-live-workload-quality-v3` replaces `nhl-numeric-workload-gated-v2` for
+new selections only. It does not change modeled probabilities or grades.
+The engine applies the checks before the existing per-market and overall caps:
+
+- Both sides require eight or more same-team games with measured ice time in
+  the workload window (last three versus five to ten earlier games). Missing
+  minutes, conflicting records or a changing workload mean research only.
+  The existing RETURNING screen is a production-dip proxy, not injury news.
+- Ordinary overs may pass with an unknown current lineup if those checks pass.
+  Lowers still require fresh, verified stable context. Power-play point overs
+  also require that verification and a PP1 or PP2 assignment. Without verified
+  assignments they stay off the board. Saves require a confirmed starter.
+- No automatic reversals or minimum pick count. The free role feed and both
+  shots-on-goal studies stay observation only. Held candidates retain their
+  reason in the pre-cap audit artifact, not the first-selection grading ledger.
+
+Run the **engine** after deploy to populate the new roster checks for the
+dashboard shortlist and entry builder. Check the `Quality holds` counts in
+the engine log and `SELECTION_POLICY` on nonempty `Picks_Current` rows.
+Judge results prospectively; historical splits motivated these checks and
+are not an independent test.
+
+Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py'`
 and `node --test tests/*.cjs`. Workload, adapter, ranking and UI tests cover
 changed/unknown/stable roles, stale proof, missing samples, teammates and no-flip behavior.
 

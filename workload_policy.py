@@ -86,7 +86,7 @@ def assess(history, context, day, now, sport):
     if flag(context.get('teammate_uncertain')):
         changed.append('Teammate availability remains uncertain')
     if flag(context.get('returning')) or flag(context.get('restricted')):
-        changed.append('Returning player or restricted workload')
+        changed.append('Return-risk flag or restricted workload; not confirmation of injury')
     try:
         stamp = datetime.fromisoformat(str(context.get('checked_at', '')).replace('Z', '+00:00'))
         fresh = stamp.tzinfo is not None and now.tzinfo is not None and 0 <= (now-stamp).total_seconds() <= 6*3600
@@ -127,10 +127,14 @@ def assess(history, context, day, now, sport):
     status = 'CHANGING' if changed else 'UNKNOWN' if unknown else 'STABLE'
     if status != 'STABLE' and context.get('source_note'):
         unknown.append(str(context['source_note']))
-    return dict(zip(FIELDS, [POLICY, status, '; '.join(changed+unknown) or 'Comparable workload and verified context',
+    result = dict(zip(FIELDS, [POLICY, status, '; '.join(changed+unknown) or 'Comparable workload and verified context',
                             recent, earlier, len(rows), now.isoformat(), day,
                             valid_until.isoformat() if valid_until else '',
                             baseline_since, context_note]))
+    # Missing lineup coverage is different from missing or conflicting game logs.
+    result['WORKLOAD_HISTORY_OK'] = bool(enough and not duplicate and team and
+                                         all(r.get('team') == team for r in rows))
+    return result
 
 
 def classify(row, workload):
