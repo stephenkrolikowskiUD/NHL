@@ -37,6 +37,29 @@ class ConfirmedEvidenceTests(EvidenceTests):
   goal=self.landing['summary']['scoring'][0]['goals'][0];goal.update(playerId=5,assists=[{'playerId':8478402}]);self.p.update(goals=0,assists=1)
   self.assertEqual(power_play_points(self.pick,self.game,self.box,self.ids,self.landing),1)
   goal['strength']='ev';self.assertEqual(power_play_points(self.pick,self.game,self.box,self.ids,self.landing),0)
+ def test_shootout_only_changes_team_score(self):
+  from grading_evidence import power_play_points
+  from copy import deepcopy
+  landing=deepcopy(self.landing)
+  landing.update(periodDescriptor={'periodType':'SO'})
+  landing['awayTeam']['score']=2
+  periods=landing['summary']['scoring']
+  periods[0]['periodDescriptor']={'periodType':'REG'}
+  for kind in ('REG','REG','OT','SO'):
+   periods.append({'periodDescriptor':{'periodType':kind},'goals':[]})
+  deciding={'playerId':8478402,'awayScore':2,'homeScore':1,'teamAbbrev':{'default':'EDM'}}
+  periods[-1]['goals'].append(deciding)
+  def result():
+   return power_play_points(self.pick,self.game,self.box,self.ids,landing)
+  self.assertEqual(result(),1)
+  deciding['teamAbbrev']['default']='SEA'
+  self.assertIsNone(result())
+  deciding['teamAbbrev']['default']='EDM'
+  periods[0]['goals'][0]['strength']='ev'
+  self.assertEqual(result(),0)
+  periods[0]['goals'].pop()
+  self.assertIsNone(result())
+
  def test_partial_ambiguous_or_inconsistent_scoring_stays_unavailable(self):
   from copy import deepcopy
   from grading_evidence import power_play_points

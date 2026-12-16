@@ -164,11 +164,30 @@ def power_play_points(pick, game, boxscore, ids, landing):
     if not isinstance(periods, list) or not periods:
         return None
     observed = {k: 0 for k in scores}; events = set(); goals = assists = pp = 0
+    shootout = (landing.get('periodDescriptor') or {}).get('periodType') == 'SO'
+    if shootout:
+        # The winning attempt adds one to the team score, never to player totals.
+        if len(periods) != 5 or any(not isinstance(p, dict) for p in periods):
+            return None
+        kinds = [(p.get('periodDescriptor') or {}).get('periodType') for p in periods]
+        if kinds != ['REG', 'REG', 'REG', 'OT', 'SO']:
+            return None
+        deciding = periods[-1].get('goals')
+        if not isinstance(deciding, list) or len(deciding) != 1 or not isinstance(deciding[0], dict):
+            return None
+        winner = max(scores, key=scores.get)
+        if (scores[winner] != min(scores.values()) + 1
+                or (deciding[0].get('teamAbbrev') or {}).get('default') != winner
+                or any(number(deciding[0].get(s+'Score')) != scores[landing[s+'Team']['abbrev']]
+                       for s in ('away','home'))):
+            return None
+        scores[winner] -= 1
+        periods = periods[:-1]
     for period in periods:
         if not isinstance(period, dict) or not isinstance(period.get('goals'), list):
             return None
         if (period.get('periodDescriptor') or {}).get('periodType') == 'SO':
-            return None  # Shootout score accounting is not inferred.
+            return None  # Unexpected or unverified shootout.
         for goal in period['goals']:
             if not isinstance(goal, dict) or not isinstance(goal.get('assists'), list):
                 return None
