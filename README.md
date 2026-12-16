@@ -33,7 +33,7 @@ Deployment: push the helper, grader, and frontend updates together. The updated 
 
 Validation: offline publication fixtures cover readback mismatch, late publication, numeric round trips, immutable selection snapshots, and retry identity. Live Sheets publication and physical-device verification are still required after deployment.
 
-A personal NHL player-prop research dashboard for turning daily hockey data, live prop markets, AI picks, and grader feedback into one mobile-first view.
+A personal NHL player-prop research dashboard for turning daily hockey data, live prop markets, engine picks, and grader feedback into one mobile-first view.
 
 This repo is the GitHub Pages frontend for the NHL system. The engine writes data to Google Sheets, the grader closes the loop after games, and `index.html` + `app.js` + `styles.css` read the workbook through public Sheets CSV endpoints.
 
@@ -45,7 +45,7 @@ This repo is the GitHub Pages frontend for the NHL system. The engine writes dat
 - Filters now use real buttons with selected-state accessibility; long player and matchup details wrap without pushing the streak count offscreen.
 - Frontend-only change: deploy GitHub Pages and refresh the phone. No engine run or API credits required.
 
-- Shows skater and goalie context for tonight's slate: game logs, home/away splits, starter status, opponent context, props, and AI picks.
+- Shows skater and goalie context for tonight's slate: game logs, home/away splits, starter status, opponent context, props, and engine picks.
 - Supports both skater and goalie workflows, including save props, shots, hits, points, and related boards.
 - Surfaces best bets, smart slips, streaks, due spots, props, Stats, and Game Entry views.
 - Displays Pick Performance analytics so confidence tiers, prop types, leans, CLV buckets, and ROI can be judged from graded history.
@@ -63,7 +63,7 @@ This repo is the GitHub Pages frontend for the NHL system. The engine writes dat
 
 - **Dash**: selected-player or goalie context, matchup, props, splits, and logs.
 - **Log**: game-log focused view.
-- **Picks**: AI picks, best bets, slips, streaks, due spots, props, and parlay helpers.
+- **Picks**: Engine Picks, Historical Signals, Slips, streaks, due spots, props, and parlay helpers.
 - **Stats**: captured-price returns, hit rate, and breakdowns by market, side, book and confidence.
 - **Game Builder**: editable single-game selections and saved entries.
 - **Info**: method notes and glossary.
@@ -140,7 +140,8 @@ requires the existing GitHub repository secrets.
 The daily workspace now includes:
 
 - **Dash:** current/prior regular-season and current-playoff samples, recent-game windows, over/under charts, home/away averages, ice time, goalie context and back-to-back status.
-- **Picks → Tonight’s Shortlist:** dated quotes for games that have not started, historical evidence, and a saved research tray. At least three measured games are required. Historical returns are observations, not forecasts.
+- **Picks → Tonight’s Shortlist:** open engine selections and their captured prices in published order. Saved picks from the current board appear here.
+- **Picks → Historical Signals:** wider market history with sample and market filters, positive price gaps, and the full saved tray. At least three measured games are required. Historical returns are observations, not forecasts.
 - **Lookup:** search all players in the loaded logs, including players off tonight’s slate.
 - **Leaders:** daily skater/goalie results and the pick ledger. Same-day records require a final schedule state. Coverage is limited to collected logs.
 - **Game Builder:** editable selections, captured book/price, overlap warnings, start-time locks, and locally saved entries. It does not calculate a combined same-game price.
@@ -249,8 +250,13 @@ Candidates sort by estimated return, sample count, then stable market identity.
 The existing maximums (three per market, ten total) apply afterward, with no
 minimum number of picks. `nhl-numeric-ranked-cap-v1` and numeric estimates are
 saved with selections and pre-cap audit artifacts. Missing Gemini credentials
-or AI outages cannot affect selection. The separate historical-return shortlist
-remains a descriptive research view, not this numerical ranking.
+or AI outages cannot affect selection.
+
+Tonight's Shortlist, Slips and Engine Picks use the same open rows from
+`Picks_Current` matched to `Slate_Status`. The engine's rank, side, line, book
+and price stay together. Slips combine distinct players, at most two per team,
+without filling gaps from other markets. Historical Signals contains the wider
+market-history filters, historical price gaps and the full saved tray.
 
 H2H and role prediction weights are unchanged. Injury effects, line assignments,
 power-play roles and confirmed goalie starts are not modeled. No legacy picks or
@@ -268,7 +274,7 @@ they are not written as new Daily_Picks or included in publication receipts.
 The research tab is cleared when empty. Existing grades are not changed.
 
 The dashboard shows a collapsible list of withheld lower markets. Ranked picks,
-historical shortlist, market suggestions, and entry additions reject those
+historical signals, market suggestions, and entry additions reject those
 lowers. Saved entries are rechecked against current workload evidence and
 labeled research-only when no longer eligible. No automatic flip to OVER occurs.
 

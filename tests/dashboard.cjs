@@ -72,22 +72,28 @@ assert.equal(run("currentSnapshot([{...snapshotRow,QUOTE_TIME:'2000-01-01T00:00:
     st.gameLogs.push({player_name:"Test Player",game_date:'2026-03-01',GAME_TYPE:2,SEASON_ID:'20252026',PTS:100});
     st.props=[{PLAYER_NAME:"Test Player",METRIC:"PTS",DK_LINE:2,OVER_ODDS:150,UNDER_ODDS:-200,REFERENCE_BOOK:'book',QUOTE_TIME:new Date().toISOString(),LAST_UPDATED:easternTodayISO()+' 12:00'}];
     st.dataVersion++;resetDerived();st.picksView='shortlist';switchTab('picks')`);
-  assert.match(app.innerHTML,/TONIGHT'S RESEARCH BOARD/);
+  assert.match(app.innerHTML,/PUBLISHED ENGINE BOARD/);
+  assert.match(app.innerHTML,/Engine Picks/);
+  assert.doesNotMatch(app.innerHTML,/AI Picks/);
+  assert.equal(run('rrShortlistRows().length'),0,'market rows cannot fill an empty board');
+  assert.equal(run('getSmartSlips().legs.length'),0);
+  run("switchPicksView('bets')");
+  assert.match(app.innerHTML,/MARKET RESEARCH/);
   assert.doesNotMatch(app.innerHTML,/Same-Stat Parlays/);
   assert.equal(run("rrScopeRows(st.gameLogs).length"),3);
   assert.equal(run("rrAvg(rrScopeRows(st.gameLogs),'PTS')"),2);
   assert.equal(run("rrToi('20:30')"),20.5);
   assert.equal(run("rrCounts(st.gameLogs.slice(0,3),'PTS',2,'UNDER').pushes"),1);
-  assert.equal(run('rrShortlistRows().length'),1,'unknown lower is not shortlisted');
+  assert.equal(run('rrSignalRows().length'),1,'unknown lower is not shortlisted');
   assert.equal(run("workloadAllowsSide('Test Player','OVER',false,'PPP')"),false);
   run("st.tonight[0].WORKLOAD_STATUS='CHANGING'");
-  assert.equal(run('rrShortlistRows().length'),0,'changing workload excludes both sides');
+  assert.equal(run('rrSignalRows().length'),0,'changing workload excludes both sides');
   run("Object.assign(st.tonight[0],{WORKLOAD_STATUS:'UNKNOWN',WORKLOAD_HISTORY_OK:'FALSE'})");
-  assert.equal(run('rrShortlistRows().length'),0,'insufficient history excludes both sides');
+  assert.equal(run('rrSignalRows().length'),0,'insufficient history excludes both sides');
   run("st.tonight[0].WORKLOAD_HISTORY_OK='TRUE'");
   assert.match(run('workloadResearchHTML()'),/research only/);
   run(`Object.assign(st.tonight[0],{WORKLOAD_POLICY:'workload-stability-v2',WORKLOAD_STATUS:'STABLE',WORKLOAD_DATE:easternTodayISO(),WORKLOAD_CHECKED_AT:new Date().toISOString(),WORKLOAD_VALID_UNTIL:new Date(Date.now()+3600000).toISOString()})`);
-  assert.equal(run('rrShortlistRows().length'),2,'verified stable lower remains available');
+  assert.equal(run('rrSignalRows().length'),2,'verified stable lower remains available');
   run("st.tonight[0].LIVE_PP_CONFIRMED=true");
   assert.equal(run("workloadAllowsSide('Test Player','OVER',false,'PPP')"),true);
   run("st.gTonight=[{...st.tonight[0],player_name:'Test Goalie',LIVE_START_CONFIRMED:false}]");
@@ -99,10 +105,10 @@ assert.equal(run("currentSnapshot([{...snapshotRow,QUOTE_TIME:'2000-01-01T00:00:
   assert.equal(run("workloadLogs(st.tonight[0].player_name,[{game_date:'2026-11-01'},{game_date:'2026-11-20'}]).length"),1,'ranking excludes old role games');
   run("delete st.tonight[0].WORKLOAD_BASELINE_SINCE");
   run(`st.tonight[0].WORKLOAD_VALID_UNTIL=new Date(Date.now()-1000).toISOString()`);
-  assert.equal(run('rrShortlistRows().length'),1,'expired verification fails closed');
+  assert.equal(run('rrSignalRows().length'),1,'expired verification fails closed');
   assert.equal(run("workloadAllowsSide('Test Player','OVER',false,'PPP')"),false);
   run(`st.tonight[0].WORKLOAD_VALID_UNTIL=new Date(Date.now()+3600000).toISOString()`);
-  run(`rrHandle('trayToggle',rrLegKey(rrShortlistRows()[0]),0,{});rrPersist()`);
+  run(`rrHandle('trayToggle',rrLegKey(rrSignalRows()[0]),0,{});rrPersist()`);
   assert.equal(run('rrState().tray.length'),1);
   run('st.research=null;rrState()');
   assert.equal(run('rrState().tray.length'),1);
@@ -117,7 +123,56 @@ assert.equal(run("currentSnapshot([{...snapshotRow,QUOTE_TIME:'2000-01-01T00:00:
   run(`rrState().builderLegs[0].start=Date.now()-1000;rrHandle('builderSave','',0,{})`);
   assert.equal(run('rrState().savedEntries.length'),1);
   run(`st.tonight[0].COMMENCE_TIME=new Date(Date.now()-1000).toISOString();st.dataVersion++;resetDerived()`);
-  assert.equal(run('rrShortlistRows().length'),0);
+  assert.equal(run('rrSignalRows().length'),0);
+  // The engine chose a different price and market than the raw feed. The
+  // historical filter, saved research tray and small log sample are irrelevant.
+  run(`st.tonight[0].COMMENCE_TIME=snapshotRow.COMMENCE_TIME;
+    st.tonight.push(...['Second','Third','Fourth','Fifth'].map((name,i)=>({
+      ...st.tonight[0],player_name:name,team_abbr:['BOS','TOR','TOR','NYR'][i]})));
+    st.slateStatus={...statusRow,PICK_COUNT:5};
+    st.boardUnavailable=false;
+    st.picks=currentSnapshot(st.tonight.map((row,i)=>({...snapshotRow,rank:i+1,team:row.team_abbr,
+      player:row.player_name,lean:i===0?'UNDER':'OVER',line:1.5,PICK_LINE:1.5,
+      PICK_BOOK:i===0?'betmgm':'draftkings',PICK_ODDS:i===0?-120:110,
+      RECOMMENDATION_STATUS:'ELIGIBLE',rationale:'Published selection'})),st.slateStatus);
+    rrState().shortMetric='PPP';st.dataVersion++;resetDerived();switchPicksView('shortlist')`);
+  assert.equal(run("rrShortlistRows().map(x=>x.rank).join(',')"),'1,2,3,4,5');
+  assert.equal((app.innerHTML.match(/class="rr-short-row"/g)||[]).length,5);
+  assert.match(app.innerHTML,/UNDER 1.5/);
+  assert.match(app.innerHTML,/BetMGM/);
+  assert.doesNotMatch(app.innerHTML,/\+250|\+150/);
+  assert.equal(run("rrVisibleTray().length"),0,'research saves do not populate Shortlist');
+  run("rrHandle('trayToggle',rrLegKey(rrShortlistRows()[0]),0,{})");
+  assert.equal(run("rrVisibleTray().length"),1);
+  run("rrHandle('trayClear','',0,{})");
+  assert.equal(run("rrState().tray.length"),1,'clearing engine saves preserves historical saves');
+  run("switchPicksView('picks')");
+  assert.match(app.innerHTML,/Published selection/);
+  assert.match(app.innerHTML,/BetMGM -120/);
+  run("switchPicksView('slips')");
+  assert.match(app.innerHTML,/Different books/);
+  assert.match(app.innerHTML,/BetMGM -120/);
+  assert.doesNotMatch(app.innerHTML,/AI-BACKED|PAYOUT|\+250/);
+  for(const n of [3,4,5]){
+    const slips=run('getSmartSlips().slips'+n);
+    assert.ok(slips.length>0&&slips.length<=8);
+    for(const {legs} of slips){
+      assert.equal(new Set(legs.map(x=>x.player)).size,n);
+      for(const leg of legs){
+        assert.ok(legs.filter(x=>x.team===leg.team).length<=2);
+        const pick=run('st.picks['+(leg.rank-1)+']');
+        assert.deepEqual([leg.player,leg.metric,leg.lean,leg.line,leg.odds,leg.book],
+          [pick.player,pick.prop_type,pick.lean,pick.line,pick.PICK_ODDS,pick.PICK_BOOK]);
+      }
+    }
+  }
+  run("st.picks[0].REFERENCE_QUOTE_TIME='2000-01-01T00:00:00Z';st.picks[1].COMMENCE_TIME=new Date(Date.now()-1000).toISOString();st.picks[2].RECOMMENDATION_STATUS='RESEARCH_ONLY'");
+  assert.equal(run("rrShortlistRows().map(x=>x.rank).join(',')"),'4,5');
+  assert.equal(run("getSmartSlips().slips3.length"),0,'do not reuse cached slips');
+  run("st.picks[3].PICK_LINE=2;st.picks[4].PICK_ODDS='';setSlipLegs('3')");
+  assert.match(app.innerHTML,/No open engine picks/);
+  assert.equal(run("getSmartSlips().legs.length"),0);
+  run("st.picks=[];st.tonight=st.tonight.slice(0,1);st.dataVersion++;resetDerived()");
   assert.equal(run("rrProfit({HIT:'YES',PICK_ODDS:150,PICK_BOOK:'book'})"),1.5);
   assert.equal(run("rrProfit({HIT:'YES'})"),null);
   run(`st.research.lookupPlayer='Test Player';st.research.lookupMode='skater';switchTab('lookup')`);

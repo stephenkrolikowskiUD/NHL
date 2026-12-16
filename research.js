@@ -98,7 +98,7 @@ function rrQuote(prop,lean){
   return {book:String(book),odds,capturedAt:prop.QUOTE_TIME};
 }
 function rrNetOdds(odds){return odds>0?odds/100:100/Math.abs(odds)}
-function rrLegKey(x){return [x.date,normalizePlayerName(x.player),x.metric,x.line,x.lean,x.book,x.odds].join('|')}
+function rrLegKey(x){return [x.date,normalizePlayerName(x.player),x.metric,x.line,x.lean,x.book,x.odds,x.runId||''].join('|')}
 function rrCurrentMarkets(scope='current'){
   return getMemo('researchMarkets:'+scope+':'+easternTodayISO(),()=>{
     const out=[];
@@ -124,11 +124,81 @@ function rrLegStatus(leg){
   if(!workloadAllowsSide(leg.player,leg.lean,leg.isG,leg.metric))return 'Research only: workload or role check not met';
   if(!Number.isFinite(leg.start))return 'Start unverified';
   if(leg.start<=Date.now())return 'Started / locked';
-  return rrFreshQuote(leg.capturedAt)?'Open':'Price stale or unverified';
+  if(leg.runId&&(st.boardUnavailable||leg.runId!==st.slateStatus?.RUN_ID))return 'Previous board';
+  if(!rrFreshQuote(leg.capturedAt)||(leg.runId&&!rrFreshQuote(leg.referenceAt)))return 'Price stale or unverified';
+  return 'Open';
 }
-function rrShortlistRows(){const r=rrState();return rrCurrentMarkets(r.shortScope).filter(x=>rrOpenLeg(x)&&x.counts.n>=3&&(r.shortMetric==='ALL'||x.metric===r.shortMetric)).sort((a,b)=>b.historicalReturn-a.historicalReturn||b.counts.n-a.counts.n)}
-function rrShortlist(){const r=rrState(),rows=rrShortlistRows();const visible=rows.slice(0,60);return `<section class="rr-page-heading"><div class="analysis-eyebrow">TONIGHT'S RESEARCH BOARD</div><h2>Shortlist</h2><p>Ranked by historical return at the current quote. This describes the selected sample; it is not a forecast or a validated edge.</p></section><div class="rr-toolbar"><select data-rr="shortScope" aria-label="Shortlist sample"><option value="current" ${r.shortScope==='current'?'selected':''}>Current regular season</option><option value="prior" ${r.shortScope==='prior'?'selected':''}>Prior regular season</option><option value="playoffs" ${r.shortScope==='playoffs'?'selected':''}>Current playoffs</option></select><select data-rr="shortMetric" aria-label="Shortlist market">${['ALL','PTS','G','A','SOG','BLK','HITS','PPP','SV','GA','G_W'].map(m=>`<option ${r.shortMetric===m?'selected':''}>${m}</option>`).join('')}</select><span>${rows.length} selections · at least 3 measured games</span></div><div class="rr-shortlist-layout"><div>${visible.length?visible.map((x,i)=>{const saved=r.tray.some(t=>rrLegKey(t)===rrLegKey(x));return `<article class="rr-short-row"><div class="rr-short-main"><span class="rr-rank">${String(i+1).padStart(2,'0')}</span><button class="rr-link" data-rr="researchPlayer" data-value="${esc(x.player)}" data-goalie="${x.isG}"><strong>${esc(x.player)}</strong><small>${esc(x.team)} vs ${esc(x.opp)} · ${rrTime(new Date(x.start).toISOString())}</small></button><div><strong>${x.lean} ${x.line}</strong><small>${esc(x.metric)}</small></div><div><strong>${fmtOdds(x.odds)}</strong><small>${esc(formatBookName(x.book))}</small></div><button data-rr="trayToggle" data-value="${esc(rrLegKey(x))}">${saved?'Remove':'Save'}</button></div><details><summary>Evidence & sample</summary><div class="rr-evidence"><span>${esc(rrScopeName(x.scope))}</span><span>${x.counts.wins} clears / ${x.counts.losses} misses / ${x.counts.pushes} pushes</span><span>${x.counts.n} measured games · ${rrFmt(x.counts.rate===null?null:x.counts.rate*100,0)}% excluding pushes</span><span>Historical return at this price: ${rrFmt(x.historicalReturn*100)}% per game</span><span>Price break-even, excluding pushes: ${(impliedProb(x.odds)*100).toFixed(1)}%</span><span>Book updated ${esc(new Date(x.capturedAt).toLocaleTimeString('en-US',{timeZone:'America/New_York',hour:'numeric',minute:'2-digit'}))} ET</span><span>${x.isG?'Goalie status: '+esc(rrRoster(x.player,true).starter_status||'unconfirmed'):'Line assignments are not inferred from points or ice time.'}</span></div></details></article>`}).join(''):rrEmpty('No eligible selections yet','This view requires today’s dated quotes, a verified future start time, and three measured games in the selected period. Try prior-season evidence early in the season.')}${rows.length>60?'<p class="rr-note">Showing the first 60; filter by market to narrow the list.</p>':''}</div>${rrTray()}</div>`}
-function rrTray(){const r=rrState();return `<aside class="rr-panel rr-tray"><h3>Saved tray <span>${r.tray.length}</span></h3><p class="rr-note">Saved prices stay attached to their book and slate date.</p>${r.tray.map((x,i)=>`<div class="rr-tray-leg"><strong>${esc(x.player)}</strong><p>${esc(x.metric)} ${esc(x.lean)} ${esc(x.line)} · ${esc(formatBookName(x.book))} ${fmtOdds(x.odds)}</p><small>${esc(x.date)} · ${rrLegStatus(x)}</small><button data-rr="trayRemove" data-index="${i}" aria-label="Remove ${esc(x.player)}">Remove</button></div>`).join('')||'<p class="rr-note">Save a shortlist selection to compare or copy it here.</p>'}<div class="rr-actions"><button data-rr="trayCopy" ${!r.tray.length?'disabled':''}>Copy tray</button><button data-rr="trayClear" ${!r.tray.length?'disabled':''}>Clear</button></div><p class="rr-note" role="status">${esc(r.notice||'')}</p></aside>`}
+// The verified snapshot is authoritative. Never reprice an engine row from the props feed.
+function rrShortlistRows(){
+  const slate=st.slateStatus;
+  if(st.boardUnavailable||slate?.STATUS!=='READY'||!slate.RUN_ID||slate.SLATE_DATE!==easternTodayISO())return [];
+  const rows=[];
+  for(const p of st.picks||[]){
+    const metric=p.prop_type,isG=isGoalieProp(metric),rank=rrNum(p.rank);
+    const line=rrNum(p.line),odds=rrNum(p.PICK_ODDS),book=String(p.PICK_BOOK||'').trim();
+    if(p.RUN_ID!==slate.RUN_ID||p.DATE!==slate.SLATE_DATE||p.RECOMMENDATION_STATUS!=='ELIGIBLE'||
+       !Number.isInteger(rank)||rank<1||rank>10||!p.player||!metric||!p.team||!['OVER','UNDER'].includes(p.lean)||
+       line===null||line!==rrNum(p.PICK_LINE)||!book||odds===null||Math.abs(odds)<100)continue;
+    const roster=rrRoster(p.player,isG);
+    const leg={rank,player:p.player,team:p.team,opp:roster.opp_abbr_tonight,metric,isG,
+      line,lean:p.lean,book,odds,date:p.DATE,start:parseStartMs(p.COMMENCE_TIME),
+      capturedAt:p.QUOTE_TIME,referenceAt:p.REFERENCE_QUOTE_TIME,runId:p.RUN_ID,
+      rationale:p.rationale,modelGames:rrNum(p.MODEL_GAMES),workload:p.WORKLOAD_STATUS};
+    if(roster.team_abbr===leg.team&&getRowStartMs(roster)===leg.start&&rrOpenLeg(leg))rows.push(leg);
+  }
+  return rows.sort((a,b)=>a.rank-b.rank);
+}
+function rrEngineEmpty(){
+  return st.boardUnavailable
+    ?rrEmpty('Engine board unavailable','Refresh after the next successful engine run.')
+    :rrEmpty('No open engine picks','Only pregame selections with fresh prices and current workload checks appear here.');
+}
+function rrSignalRows(){
+  const r=rrState();
+  return rrCurrentMarkets(r.shortScope)
+    .filter(x=>rrOpenLeg(x)&&x.counts.n>=3&&(r.shortMetric==='ALL'||x.metric===r.shortMetric))
+    .sort((a,b)=>b.historicalReturn-a.historicalReturn||b.counts.n-a.counts.n);
+}
+function rrSelectionRow(x,index){
+  const saved=rrState().tray.some(t=>rrLegKey(t)===rrLegKey(x));
+  const evidence=x.runId
+    ?`<span>Engine rank #${x.rank}</span><span>${x.modelGames??'Unknown'} measured games</span><span>${x.workload==='STABLE'?'Verified stable workload':'Current role unverified'}</span>`
+    :`<span>${esc(rrScopeName(x.scope))}</span><span>${x.counts.wins} clears / ${x.counts.losses} misses / ${x.counts.pushes} pushes</span>
+       <span>${x.counts.n} measured games · ${rrFmt(x.counts.rate===null?null:x.counts.rate*100,0)}% excluding pushes</span>
+       <span>Historical return at this price: ${rrFmt(x.historicalReturn*100)}% per game</span>
+       <span>Price break-even, excluding pushes: ${(impliedProb(x.odds)*100).toFixed(1)}%</span>`;
+  return `<article class="rr-short-row"><div class="rr-short-main">
+    <span class="rr-rank">${String(x.rank??index+1).padStart(2,'0')}</span>
+    <button class="rr-link" data-rr="researchPlayer" data-value="${esc(x.player)}" data-goalie="${x.isG}"><strong>${esc(x.player)}</strong><small>${esc(x.team)} vs ${esc(x.opp)} · ${rrTime(new Date(x.start).toISOString())}</small></button>
+    <div><strong>${x.lean} ${x.line}</strong><small>${esc(x.metric)}</small></div>
+    <div><strong>${fmtOdds(x.odds)}</strong><small>${esc(formatBookName(x.book))}</small></div>
+    <button data-rr="trayToggle" data-value="${esc(rrLegKey(x))}">${saved?'Remove':'Save'}</button></div>
+    <details><summary>Evidence & sample</summary><div class="rr-evidence">${evidence}
+    <span>Book updated ${esc(new Date(x.capturedAt).toLocaleTimeString('en-US',{timeZone:'America/New_York',hour:'numeric',minute:'2-digit'}))} ET</span>
+    <span>${x.isG?'Goalie status: '+esc(rrRoster(x.player,true).starter_status||'unconfirmed'):'Line assignments are not inferred from points or ice time.'}</span>
+    </div></details></article>`;
+}
+function rrShortlist(){
+  const rows=rrShortlistRows();
+  return `<section class="rr-page-heading"><div class="analysis-eyebrow">PUBLISHED ENGINE BOARD</div>
+    <h2>Tonight’s Shortlist</h2><p>${rows.length} open engine pick${rows.length===1?'':'s'} in published order. For the wider market, see Historical Signals.</p></section>
+    <div class="rr-shortlist-layout"><div>${rows.length?rows.map(rrSelectionRow).join(''):rrEngineEmpty()}</div>${rrTray()}</div>`;
+}
+function rrHistoricalSignals(){
+  const r=rrState(),rows=rrSignalRows();
+  return `<section class="rr-page-heading"><div class="analysis-eyebrow">MARKET RESEARCH</div>
+    <h2>Historical Signals</h2><p>Ranked by historical return at the displayed price. These are research results, not the engine’s published picks.</p></section>
+    <div class="rr-toolbar"><select data-rr="shortScope" aria-label="Historical sample"><option value="current" ${r.shortScope==='current'?'selected':''}>Current regular season</option><option value="prior" ${r.shortScope==='prior'?'selected':''}>Prior regular season</option><option value="playoffs" ${r.shortScope==='playoffs'?'selected':''}>Current playoffs</option></select><select data-rr="shortMetric" aria-label="Historical market">${['ALL','PTS','G','A','SOG','BLK','HITS','PPP','SV','GA','G_W'].map(m=>`<option ${r.shortMetric===m?'selected':''}>${m}</option>`).join('')}</select><span>${rows.length} selections · at least 3 measured games</span></div>
+    <div class="rr-shortlist-layout"><div>${rows.length?rows.slice(0,60).map(rrSelectionRow).join(''):rrEmpty('No matching signals','Try another sample period or market.')}
+    ${rows.length>60?'<p class="rr-note">Showing the first 60; filter by market to narrow the list.</p>':''}</div>${rrTray()}</div>`;
+}
+function rrVisibleTray(){
+  const {tray}=rrState();
+  if(st.picksView!=='shortlist')return tray;
+  const keys=new Set(rrShortlistRows().map(rrLegKey));
+  return tray.filter(x=>keys.has(rrLegKey(x)));
+}
+function rrTray(){const r=rrState(),visible=rrVisibleTray();return `<aside class="rr-panel rr-tray"><h3>Saved tray <span>${visible.length}</span></h3><p class="rr-note">${st.picksView==='shortlist'?'Saved open picks from this run. See Historical Signals for all saved selections.':'Saved prices stay attached to their book and slate date.'}</p>${visible.map(x=>`<div class="rr-tray-leg"><strong>${esc(x.player)}</strong><p>${esc(x.metric)} ${esc(x.lean)} ${esc(x.line)} · ${esc(formatBookName(x.book))} ${fmtOdds(x.odds)}</p><small>${esc(x.date)} · ${rrLegStatus(x)}</small><button data-rr="trayRemove" data-index="${r.tray.indexOf(x)}" aria-label="Remove ${esc(x.player)}">Remove</button></div>`).join('')||'<p class="rr-note">Save a selection to compare or copy it here.</p>'}<div class="rr-actions"><button data-rr="trayCopy" ${!visible.length?'disabled':''}>Copy tray</button><button data-rr="trayClear" ${!visible.length?'disabled':''}>Clear</button></div><p class="rr-note" role="status">${esc(r.notice||'')}</p></aside>`}
 function rrProfit(p){const hit=String(p.HIT||'').toUpperCase(),odds=rrNum(p.PICK_ODDS);if(!p.PICK_BOOK||odds===null||Math.abs(odds)<100)return null;return hit==='YES'?rrNetOdds(odds):hit==='NO'?-1:hit==='PUSH'?0:null}
 function rrPerformance(rows){const settled=rows.filter(p=>['YES','NO','PUSH'].includes(String(p.HIT||'').toUpperCase()));const prices=settled.map(rrProfit).filter(x=>x!==null);const hits=settled.filter(p=>p.HIT==='YES').length,misses=settled.filter(p=>p.HIT==='NO').length,pushes=settled.length-hits-misses;const profit=prices.reduce((a,b)=>a+b,0);return {settled:settled.length,hits,misses,pushes,dnp:rows.filter(p=>p.HIT==='DNP').length,pending:rows.filter(p=>!['YES','NO','PUSH','DNP'].includes(p.HIT)).length,priced:prices.length,unpriced:settled.length-prices.length,profit:prices.length?profit:null,roi:prices.length?profit/prices.length*100:null,hitRate:hits+misses?hits/(hits+misses)*100:null}}
 function rrLedgerTable(rows){return rows.length?`<div class="rr-table-wrap"><table><thead><tr><th>Date</th><th>Player</th><th>Selection</th><th>Captured book / odds</th><th>Result</th><th>Units</th></tr></thead><tbody>${rows.slice().sort((a,b)=>String(b.DATE).localeCompare(String(a.DATE))).slice(0,150).map(p=>`<tr><td>${esc(p.DATE||p.GAME_DATE)}</td><td>${esc(p.player)}</td><td>${esc(p.prop_type)} ${esc(p.lean)} ${esc(p.line)}</td><td>${p.PICK_BOOK&&rrNum(p.PICK_ODDS)!==null?esc(formatBookName(p.PICK_BOOK))+' '+fmtOdds(p.PICK_ODDS):'Unpriced'}</td><td>${esc(p.HIT||'Pending')}</td><td>${rrFmt(rrProfit(p),2)}</td></tr>`).join('')}</tbody></table></div>${rows.length>150?'<p class="rr-note">Latest 150 rows shown; totals include every row in the period.</p>':''}`:rrEmpty('No picks for this period','Recorded picks and results appear here after the engine and grader run.')}
@@ -176,10 +246,10 @@ else if(action==='lookupMode'){r.lookupMode=value;r.lookupPlayer='';r.lookupMetr
 else if(action==='lookupPlayer')r.lookupPlayer=value;
 else if(action==='leadersMode'){r.leadersMode=value;r.leadersMetric=value==='goalie'?'SV':'PTS'}
 else if(action==='leaderPlayer'||action==='researchPlayer'){r.lookupMode=action==='leaderPlayer'?r.leadersMode:el.dataset.goalie==='true'?'goalie':'skater';r.lookupPlayer=value;r.lookupMetric=r.lookupMode==='goalie'?'SV':'PTS';r.lookup='';st.activeTab='lookup'}
-else if(action==='trayToggle'){const x=rrShortlistRows().find(x=>rrLegKey(x)===value);if(!x||!rrOpenLeg(x))return;const key=rrLegKey(x);if(r.tray.some(t=>rrLegKey(t)===key))r.tray=r.tray.filter(t=>rrLegKey(t)!==key);else if(r.tray.length<100)r.tray.push({...x});rrPersist()}
+else if(action==='trayToggle'){const rows=st.picksView==='bets'?rrSignalRows():rrShortlistRows();const x=rows.find(x=>rrLegKey(x)===value);if(!x||!rrOpenLeg(x))return;const key=rrLegKey(x);if(r.tray.some(t=>rrLegKey(t)===key))r.tray=r.tray.filter(t=>rrLegKey(t)!==key);else if(r.tray.length<100)r.tray.push({...x});rrPersist()}
 else if(action==='trayRemove'){r.tray.splice(index,1);rrPersist()}
-else if(action==='trayClear'){r.tray=[];rrPersist()}
-else if(action==='trayCopy'){rrCopy(r.tray,'NHL saved tray');return}
+else if(action==='trayClear'){const visible=new Set(rrVisibleTray());r.tray=r.tray.filter(x=>!visible.has(x));rrPersist()}
+else if(action==='trayCopy'){rrCopy(rrVisibleTray(),'NHL saved tray');return}
 else if(action==='builderGame'){r.builderGame=value;r.builderLegs=[]}
 else if(action==='builderAdd'){const leg=rrBuilderCandidates().find(x=>rrLegKey(x)===value);if(!leg||!rrOpenLeg(leg))return;if(r.builderLegs.length>=8)r.notice='Maximum eight selections per entry.';else if(r.builderLegs.some(x=>normalizePlayerName(x.player)===normalizePlayerName(leg.player)&&x.metric===leg.metric))r.notice='This player and market are already selected. Remove that selection before choosing another side or line.';else r.builderLegs.push({...leg})}
 else if(action==='builderRemove')r.builderLegs.splice(index,1);
@@ -190,4 +260,4 @@ else if(action==='entryCopy'){const e=r.savedEntries[index];if(e)rrCopy(e.legs,e
 else if(action==='entryRemove'){r.savedEntries.splice(index,1);rrPersist()}
 render()}
 function rrBind(){const app=document.getElementById('app');if(app.dataset?.researchBound)return;if(app.dataset)app.dataset.researchBound='true';app.addEventListener('click',e=>{const el=e.target.closest?.('button[data-rr]');if(el&&!el.disabled)rrHandle(el.dataset.rr,el.dataset.value,Number(el.dataset.index),el)});app.addEventListener('change',e=>{const el=e.target;if(el.matches?.('select[data-rr],input[data-rr]'))rrHandle(el.dataset.rr,el.value,Number(el.dataset.index),el)});app.addEventListener('input',e=>{const el=e.target;if(el.dataset?.rr==='lookup')rrHandle('lookup',el.value,0,el)})}
-function rrInfo(){return `<section class="rr-page-heading"><div class="analysis-eyebrow">HOW TO READ THIS</div><h2>Research notes</h2></section><div class="rr-analysis-grid"><section class="rr-panel"><h3>Samples stay separate</h3><p>Current regular season, prior regular season and current playoffs are separate choices. All loaded history includes legacy games without game-type tags. Missing measurements are excluded, not counted as zero.</p></section><section class="rr-panel"><h3>Shortlist evidence</h3><p>Clear rates and historical returns describe observed games at the displayed line and price. They are not calibrated forecasts. A minimum of three games is an availability filter, not proof of reliability.</p></section><section class="rr-panel"><h3>Prices and results</h3><p>The engine captures book, price and line together when saving a pick. Returns use one unit per priced settled pick. Pushes return the stake, DNPs are excluded, and legacy picks without prices remain unpriced.</p></section><section class="rr-panel"><h3>Usage and goalie status</h3><p>Ice time and power-play points come from game logs. Line and power-play unit assignments display only if supplied. A goalie listed on a roster is not a confirmed starter.</p></section><section class="rr-panel"><h3>Saved selections</h3><p>Tray and saved entries persist only in this browser. They retain their captured prices and slate date. Started games lock automatically; archived selections are still available for review and copying.</p></section><section class="rr-panel"><h3>Coverage</h3><p>The engine collects logs for slate teams and preserves historical records. Lookup and Leaders cover those loaded players and dates, not a guaranteed complete league archive. The dashboard checks Sheets every five minutes; source timestamps show when the data was produced.</p></section></div>`}
+function rrInfo(){return `<section class="rr-page-heading"><div class="analysis-eyebrow">HOW TO READ THIS</div><h2>Research notes</h2></section><div class="rr-analysis-grid"><section class="rr-panel"><h3>Samples stay separate</h3><p>Current regular season, prior regular season and current playoffs are separate choices. All loaded history includes legacy games without game-type tags. Missing measurements are excluded, not counted as zero.</p></section><section class="rr-panel"><h3>Engine picks and history</h3><p>Shortlist and Slips use only open published engine picks. Historical Signals covers the broader market. Clear rates and historical returns describe observed games at the displayed line and price. They are not calibrated forecasts. A minimum of three games is an availability filter, not proof of reliability.</p></section><section class="rr-panel"><h3>Prices and results</h3><p>The engine captures book, price and line together when saving a pick. Returns use one unit per priced settled pick. Pushes return the stake, DNPs are excluded, and legacy picks without prices remain unpriced.</p></section><section class="rr-panel"><h3>Usage and goalie status</h3><p>Ice time and power-play points come from game logs. Line and power-play unit assignments display only if supplied. A goalie listed on a roster is not a confirmed starter.</p></section><section class="rr-panel"><h3>Saved selections</h3><p>Tray and saved entries persist only in this browser. They retain their captured prices and slate date. Started games lock automatically; archived selections are still available for review and copying.</p></section><section class="rr-panel"><h3>Coverage</h3><p>The engine collects logs for slate teams and preserves historical records. Lookup and Leaders cover those loaded players and dates, not a guaranteed complete league archive. The dashboard checks Sheets every five minutes; source timestamps show when the data was produced.</p></section></div>`}

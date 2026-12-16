@@ -181,7 +181,7 @@ function getPickGuard(latestDate,picksCount){
   const today=easternTodayISO();
   if(st.boardUnavailable)return {level:'warn',text:'Current rankings unavailable or incomplete. Refresh after the next engine run.'};
   if(!picksCount)return {level:'info',text:'No open selections with fresh prices on this slate.'};
-  if(latestDate&&latestDate!==today)return{level:"warn",text:`Showing stale AI picks from ${latestDate}. Engine may be incomplete.`};
+  if(latestDate&&latestDate!==today)return{level:"warn",text:`Showing stale engine picks from ${latestDate}. Engine may be incomplete.`};
   return null;
 }
 function renderPickGuard(guard){
@@ -328,51 +328,72 @@ function getBestBets(){
 }
 
 // ═══ SMART SLIPS ═══
-function getConvictionLegs(){
-  const SLIP_WORTHY=new Set(["PTS","G","A","SOG","BLK","PPP","SV","GA","G_W","UD_FP"]);
-  const bets=getBestBets().filter(b=>b.edge>0&&!b.returning&&!getLockInfo(b.name,b.isG).started).filter(b=>{
-    if(!SLIP_WORTHY.has(b.metric))return false;
-    if(b.lean==="UNDER"&&parseFloat(b.dkLine)<=0.5)return false;
-    return true;
-  });if(!bets.length)return[];
-  const latestDate=getLatestPickDate();
-  const latestRun=getLatestPickRun();
-  const aiMap=new Map();st.picks.filter(pk=>normalizeDate(pk.DATE||pk.date)===latestDate&&toNum(pk.RUN_NUMBER||pk.run_number||0)===latestRun).forEach(pk=>{if(pk.player)aiMap.set(normalizePlayerName(pk.player),pk)});
-  const streakMap=new Map();try{getStreaks().forEach(s=>{streakMap.set(`${normalizePlayerName(s.player)}|${normalizePropMetric(s.stat)}`,s)})}catch(e){}
-  const legs=[];
-  for(const b of bets){const nl=normalizePlayerName(b.name);const evScore=Math.min(b.edge*40,10);let aiScore=0;
-    const ai=aiMap.get(nl);let aiAgrees=false;let aiConflictLevel="",aiDisagreementText="";if(ai){const c=normalizeConfidence(ai.confidence);const aiLean=normalizeLeanText(ai.lean);const aiMetric=normalizePropMetric(ai.prop_type);const betMetric=normalizePropMetric(b.metric);const aiComps=COMBO_STATS[aiMetric]||[aiMetric];const betComps=COMBO_STATS[betMetric]||[betMetric];const metricsRelated=betComps.some(x=>aiComps.includes(x))||aiComps.some(x=>betComps.includes(x));if(metricsRelated&&aiLean&&aiLean!==b.lean){aiConflictLevel=aiMetric===betMetric?"strong":"soft";aiDisagreementText=aiMetric===betMetric?`AI says ${aiLean} ${aiMetric}`:`AI leans ${aiLean} ${aiMetric}`;aiScore-=c==="SMASH"?2.5:c==="STRONG"?1.5:0.75}else if(aiAgreesWithBet(ai,b)){aiScore=c==="SMASH"?6:4;aiAgrees=true}}
-    let streakScore=0;const sk=streakMap.get(`${nl}|${normalizePropMetric(propToLogCol(b.metric))}`);if(sk){streakScore=sk.streak>=7?3:sk.streak>=5?2:1}
-    const reliScore=Math.min(b.total/10,2),hrScore=b.hitRate>=0.8?2:b.hitRate>=0.65?1:0;
-    const conviction=evScore+aiScore+streakScore+reliScore+hrScore;
-    let signals=[];if(aiAgrees){const c=normalizeConfidence(ai.confidence);signals.push(c==="SMASH"?"🤖 SMASH":"🤖 AI")}
-    if(aiConflictLevel==="strong")signals.push("⚠️ AI conflict");else if(aiConflictLevel==="soft")signals.push("⚠️ AI cross-check");
-    if(sk)signals.push(`🔥 ${sk.streak}G`);if(b.edge>=0.15)signals.push("💎 Elite");else if(b.edge>=0.08)signals.push("📈 Strong");
-    if(b.hitRate>=0.8)signals.push(`✅ ${(b.hitRate*100).toFixed(0)}%`);
-    legs.push({...b,conviction,signals,hasAI:aiAgrees,hasAIConflict:!!aiConflictLevel,aiConflictLevel,aiDisagreementText,hasStreak:!!sk,teamSlot:b.teamSlot||`${b.team}${b.isG?":G":":S"}`,gameTotal:toNum(b.gameTotal),lineMateEligible:!b.isG});
-  }legs.sort((a,b)=>b.conviction-a.conviction);return legs;
-}
+// At most ten engine picks. Enumerate valid combinations without changing
+// any leg's side, line or price, then prefer lower sums of published ranks.
 function generateSlips(legs,n){
-  if(legs.length<n)return[];const slips=[];const maxIter=n<=3?500:300;
-  const seen=new Set();const dedupedLegs=legs.filter(l=>{const k=l.name.toLowerCase();if(seen.has(k))return false;seen.add(k);return true;});const pool=dedupedLegs.slice(0,n<=3?15:n<=4?18:20);
-  function gen(s,cur,used,tc){if(cur.length===n){let sc=cur.reduce((s,l)=>s+l.conviction,0);const slipTags=[];for(let i=0;i<cur.length;i++){for(let j=i+1;j<cur.length;j++){const a=cur[i],b=cur[j];if(a.lineMateEligible&&b.lineMateEligible&&a.team===b.team&&Math.max(toNum(a.gameTotal),toNum(b.gameTotal))>=6){sc*=1.15;slipTags.push("🔗 LINE MATES")}}}slips.push({legs:cur.slice(),score:sc,avgEdge:cur.reduce((s,l)=>s+l.edge,0)/n,avgHitRate:cur.reduce((s,l)=>s+l.hitRate,0)/n,teams:[...new Set(cur.map(l=>l.teamSlot||l.team))],slipTags:[...new Set(slipTags)]});return}
-    for(let i=s;i<pool.length&&slips.length<maxIter;i++){const l=pool[i];if(used.has(l.name))continue;const slot=l.teamSlot||l.team;const t=tc.get(slot)||0;if(t>=2)continue;used.add(l.name);tc.set(slot,t+1);cur.push(l);gen(i+1,cur,used,tc);cur.pop();used.delete(l.name);tc.set(slot,t)}}
-  gen(0,[],new Set(),new Map());slips.sort((a,b)=>b.score-a.score);
-  const MAX_SLIPS=8;let selected=[];
-  for(let cap=2;cap<=MAX_SLIPS;cap++){
-    selected=[];const playerUsageCount=new Map();
-    for(const slip of slips){
-      if(selected.length>=MAX_SLIPS)break;
-      const overUsed=slip.legs.some(l=>(playerUsageCount.get(l.name.toLowerCase())||0)>=cap);
-      if(overUsed)continue;
-      selected.push(slip);
-      slip.legs.forEach(l=>{const k=l.name.toLowerCase();playerUsageCount.set(k,(playerUsageCount.get(k)||0)+1);});
+  const candidates=[];
+  function add(start,selected,rankSum){
+    if(selected.length===n){
+      candidates.push({legs:selected,rankSum});
+      return;
     }
-    if(selected.length>=MAX_SLIPS)break;
+    for(let i=start;i<=legs.length-(n-selected.length);i++){
+      const leg=legs[i],name=normalizePlayerName(leg.player);
+      if(selected.some(x=>normalizePlayerName(x.player)===name))continue;
+      if(selected.filter(x=>x.team===leg.team).length>=2)continue;
+      add(i+1,[...selected,leg],rankSum+leg.rank);
+    }
   }
-  return selected.slice(0,MAX_SLIPS);
+  add(0,[],0);
+  candidates.sort((a,b)=>a.rankSum-b.rankSum);
+  // Spread repeat appearances across the displayed combinations where possible.
+  const chosen=[],usage=new Map();
+  for(let limit=2;limit<=8;limit++){
+    for(const slip of candidates){
+      if(chosen.includes(slip)||slip.legs.some(x=>(usage.get(x.player)||0)>=limit))continue;
+      chosen.push(slip);
+      for(const x of slip.legs)usage.set(x.player,(usage.get(x.player)||0)+1);
+      if(chosen.length===8)return chosen;
+    }
+  }
+  return chosen;
 }
-function getSmartSlips(){return getMemo("smartSlips",()=>{const legs=getConvictionLegs();return{legs,slips3:generateSlips(legs,3),slips4:generateSlips(legs,4),slips5:generateSlips(legs,5)}})}
+function getSmartSlips(){
+  // Recheck game locks and price expiry even when the sheet has not refreshed.
+  const legs=rrShortlistRows();
+  return {legs,slips3:generateSlips(legs,3),slips4:generateSlips(legs,4),slips5:generateSlips(legs,5)};
+}
+function renderEngineSlips(){
+  const board=getSmartSlips(),slips=board['slips'+st.slipLegs];
+  const heading=`<section class="rr-page-heading"><div class="analysis-eyebrow">FROM TONIGHT’S SHORTLIST</div>
+    <h2>Slips</h2><p>${board.legs.length} open engine picks. One leg per player, at most two per team. Prices are per leg, not a combined payout.</p></section>`;
+  if(!board.legs.length)return heading+rrEngineEmpty();
+  const controls=`<div class="slip-controls">${['3','4','5'].map(n=>`<button class="pf-btn ${st.slipLegs===n?'active':''}" aria-pressed="${st.slipLegs===n}" onclick="setSlipLegs('${n}')">${n}-Leg</button>`).join('')}</div>`;
+  if(!slips.length)return heading+controls+rrEmpty('No matching combinations','Not enough distinct open picks for this slip size. No extra markets were added.');
+  return heading+controls+slips.map((slip,i)=>`<div class="slip-card">
+    <div class="slip-header"><span class="slip-rank">#${i+1} · ${st.slipLegs}-LEG</span><span class="slip-score">Engine ranks ${slip.legs.map(x=>'#'+x.rank).join(' / ')}</span></div>
+    <div class="slip-legs">${slip.legs.map(x=>`<div class="slip-leg">
+      <span class="slip-leg-team">${esc(x.team)}</span>
+      <div style="flex:1;min-width:0"><span class="slip-leg-name">${playerLink(x.player)}</span>
+        <div class="bet-meta">${esc(formatBookName(x.book))} ${fmtOdds(x.odds)} · ${rrTime(new Date(x.start).toISOString())}</div></div>
+      <div class="slip-leg-prop"><span class="slip-leg-metric">${esc(x.metric)}</span><span class="slip-leg-lean ${x.lean.toLowerCase()}">${x.lean} ${x.line}</span></div>
+    </div>`).join('')}</div>
+    ${renderCrossBookWarning(slip.legs)}</div>`).join('');
+}
+function renderEnginePicks(){
+  const rows=rrShortlistRows();
+  const heading=`<section class="rr-page-heading"><div class="analysis-eyebrow">SELECTION DETAILS</div>
+    <h2>Engine Picks</h2><p>The rationale and recorded price behind each open Shortlist pick.</p></section>`;
+  if(!rows.length)return heading+rrEngineEmpty();
+  return heading+`<div class="cards-grid">${rows.map(x=>`<article class="pick-card">
+    <div><span class="pick-rank">#${x.rank}</span><span class="pick-player">${playerLink(x.player)}</span></div>
+    <div class="pick-matchup">${esc(x.team)} vs ${esc(x.opp)} · ${rrTime(new Date(x.start).toISOString())}</div>
+    <div class="pick-prop"><div class="pick-type">${esc(x.metric)}</div>
+      <div class="pick-lean ${x.lean.toLowerCase()}">${x.lean} ${x.line}</div>
+      <div class="pick-conf">${esc(formatBookName(x.book))} ${fmtOdds(x.odds)}</div></div>
+    ${x.rationale?`<div class="pick-rationale">${esc(x.rationale)}</div>`:''}
+  </article>`).join('')}</div>`;
+}
 
 // ═══ STREAKS ═══
 function getStreakHeat(s){if(s>=10)return{l:"INFERNO",c:"#ef4444",cls:"inferno"};if(s>=5)return{l:"ON FIRE",c:"#ff6b35",cls:"fire"};if(s>=3)return{l:"HOT",c:"#ffaa00",cls:"hot"};return{l:"WARM",c:"#ffd966",cls:"warm"}}
@@ -536,7 +557,7 @@ function getConvergenceBoard(){
     const bestBet=bestBetMap.get(normalizePlayerName(pk.player));
     if(!aiAgreesWithBet(pk,bestBet))return;
     const conf=normalizeConfidence(pk.confidence);
-    add(pk.player,"AI",conf==="SMASH"?4:conf==="STRONG"?3:2,{detail:`${pk.lean||""} ${pk.prop_type||""} ${pk.line||""}`.trim()});
+    add(pk.player,"Engine",conf==="SMASH"?4:conf==="STRONG"?3:2,{detail:`${pk.lean||""} ${pk.prop_type||""} ${pk.line||""}`.trim()});
   });
   getStreaks().slice(0,20).forEach(s=>add(s.player,"Streaks",s.streak>=7?3:s.streak>=5?2.5:2,{team:s.team,opp:s.opp,detail:`${s.streak}G ${s.stat}`}));
   getDueBoard().slice(0,20).forEach(d=>add(d.name,"Due",1.5+Math.min((d.totalScore||0)/12,2),{team:d.team,opp:d.opp,detail:`Due ${d.stat}`}));
@@ -548,13 +569,13 @@ function renderConvergenceHTML(){
   const board=getConvergenceBoard();
   if(!board.length)return"";
   const top=board[0];
-  return `<div class="convergence-shell"><details class="convergence-details"><summary class="convergence-toggle"><div class="convergence-title"><div style="color:var(--accent);font-size:13px;font-weight:700">🏆 Players of the Day</div><div style="color:var(--ink-muted);font-size:10px">Cross-tab convergence from Best Bets, AI, Streaks, Due, and Snipers.</div></div><div class="convergence-kpis"><span class="convergence-chip"><strong style="color:var(--accent)">${top.sourceCount}</strong> top</span><span class="convergence-chip"><strong>${board.length}</strong> 2+</span><span class="convergence-chip"><strong style="color:#22c55e">${board.filter(p=>p.sourceCount>=3).length}</strong> 3+</span></div></summary><div class="convergence-body"><div class="bet-summary">
+  return `<div class="convergence-shell"><details class="convergence-details"><summary class="convergence-toggle"><div class="convergence-title"><div style="color:var(--accent);font-size:13px;font-weight:700">🏆 Players of the Day</div><div style="color:var(--ink-muted);font-size:10px">Cross-tab convergence from Best Bets, Engine Picks, Streaks, Due, and Snipers.</div></div><div class="convergence-kpis"><span class="convergence-chip"><strong style="color:var(--accent)">${top.sourceCount}</strong> top</span><span class="convergence-chip"><strong>${board.length}</strong> 2+</span><span class="convergence-chip"><strong style="color:#22c55e">${board.filter(p=>p.sourceCount>=3).length}</strong> 3+</span></div></summary><div class="convergence-body"><div class="bet-summary">
     <div class="bs-card"><div class="bs-val" style="color:var(--accent)">${top.sourceCount}</div><div class="bs-lbl">TOP SIGNALS</div></div>
     <div class="bs-card"><div class="bs-val">${board.length}</div><div class="bs-lbl">2+ SURFACES</div></div>
     <div class="bs-card"><div class="bs-val" style="color:#22c55e">${board.filter(p=>p.sourceCount>=3).length}</div><div class="bs-lbl">3+ MATCHES</div></div>
   </div>
   <div class="cards-grid">
-    ${board.map((p,i)=>`<div class="bet-card ${i===0?"elite":"mid"}" style="cursor:pointer;border-color:${i===0?"var(--accent)":"var(--border-1)"}" onclick="streakToDash('${esc(p.name)}')"><div class="bet-left"><div class="bet-name">${i===0?"🏆 ":""}${playerLink(p.name)}</div><div class="bet-meta">${esc(p.team||"")} ${p.opp?`vs ${esc(p.opp)}`:""}</div>${p.detail?`<div class="bet-prop"><span class="prop-metric" style="font-size:10px">Lead</span><span style="color:#cbd5e1;font-size:11px">${esc(p.detail)}</span></div>`:""}<div class="draft-tags" style="margin-top:6px">${p.sourceList.map(s=>`<span class="draft-tag" style="background:#0f203822;color:${s==="AI"?"#22c55e":s==="Best Bets"?"var(--accent)":s==="Streaks"?"#ffaa00":s==="Due"?"var(--accent-soft)":"#f59726"}">${esc(s)}</span>`).join("")}</div></div><div class="bet-right"><div class="bet-edge pos">${p.sourceCount}x</div><div class="bet-sub">signals</div></div></div>`).join("")}
+    ${board.map((p,i)=>`<div class="bet-card ${i===0?"elite":"mid"}" style="cursor:pointer;border-color:${i===0?"var(--accent)":"var(--border-1)"}" onclick="streakToDash('${esc(p.name)}')"><div class="bet-left"><div class="bet-name">${i===0?"🏆 ":""}${playerLink(p.name)}</div><div class="bet-meta">${esc(p.team||"")} ${p.opp?`vs ${esc(p.opp)}`:""}</div>${p.detail?`<div class="bet-prop"><span class="prop-metric" style="font-size:10px">Lead</span><span style="color:#cbd5e1;font-size:11px">${esc(p.detail)}</span></div>`:""}<div class="draft-tags" style="margin-top:6px">${p.sourceList.map(s=>`<span class="draft-tag" style="background:#0f203822;color:${s==="Engine"?"#22c55e":s==="Best Bets"?"var(--accent)":s==="Streaks"?"#ffaa00":s==="Due"?"var(--accent-soft)":"#f59726"}">${esc(s)}</span>`).join("")}</div></div><div class="bet-right"><div class="bet-edge pos">${p.sourceCount}x</div><div class="bet-sub">signals</div></div></div>`).join("")}
   </div></div></details></div>`;
 }
 
@@ -673,7 +694,7 @@ function entryBestBook(prop,lean){if(!prop)return null;const side=String(lean||'
 function renderEntryBestBookLine(prop,lean){const b=entryBestBook(prop,lean);if(!b)return '';const color=b.isDK?'var(--ink-muted)':'var(--accent)';const delta=b.delta!==null&&!b.isDK&&Math.abs(b.delta)>0.05?` (${b.delta>0?'+':''}${b.delta.toFixed(1)}pp${b.delta>=3?' ⭐':''})`:'';return `<div style="font-size:10px;color:${color};font-weight:800;margin-top:3px">🏪 Best @ ${entryBookName(b.book)} ${entryFmtOdds(b.odds)}${delta}</div>`}
 function entryBestBookKey(leg){const b=entryBestBook(leg.prop,leg.lean);return b?entryBookName(b.book):''}
 function entryPerfWLB(metric){const mn=entryMetric(metric);const row=(st.pickPerformance||[]).find(r=>String(r.DIMENSION_TYPE||r.dimension_type||'').toLowerCase()==='prop_type_norm'&&entryMetric(r.DIMENSION_VALUE||r.dimension_value)===mn&&String(r.TIME_WINDOW||r.time_window||'')==='all_time'&&String(r.MIN_SAMPLE_FLAG||r.min_sample_flag||'').toUpperCase()==='TRUE');const v=row?Number(row.WILSON_LOWER_95||row.wilson_lower_95):NaN;return Number.isFinite(v)?v:GAME_ENTRY_DEFAULT_WLB}
-function buildCandidatePool(gameId){const games=getEntryGames();const game=games.find(g=>g.id===gameId);if(!game)return {game:null,candidates:[]};const roster=entryRosterRows().filter(r=>r.id===gameId);const playerNames=new Set(roster.map(r=>normalizePlayerName(r.player)));const candidates=[];const seenAI=new Set();entryLatestPicks().forEach(p=>{const g=entryGameFromText(p.game||p.GAME||p.matchup||p.MATCHUP);let inGame=g&&g.id===gameId;if(!inGame&&playerNames.has(normalizePlayerName(p.player)))inGame=true;if(!inGame)return;const prop=entryFindProp(p.player,p.prop_type,p.line);if(!prop)return;const lean=String(p.lean||'OVER').toUpperCase()==='UNDER'?'UNDER':'OVER';const odds=lean==='OVER'?prop.OVER_ODDS:prop.UNDER_ODDS;if(!odds)return;const key=`${normalizePlayerName(p.player)}|${entryMetric(p.prop_type)}|${lean}`;seenAI.add(key);candidates.push({player:p.player,prop_type:entryMetric(p.prop_type),line:p.line||prop.DK_LINE,lean,odds,ai_tier:normalizeConfidence(p.confidence),source:'AI',prop})});(st.props||[]).forEach(prop=>{if(!playerNames.has(normalizePlayerName(prop.PLAYER_NAME)))return;['OVER','UNDER'].forEach(lean=>{const odds=lean==='OVER'?prop.OVER_ODDS:prop.UNDER_ODDS;if(!odds)return;const key=`${normalizePlayerName(prop.PLAYER_NAME)}|${entryMetric(prop.METRIC)}|${lean}`;if(seenAI.has(key))return;candidates.push({player:prop.PLAYER_NAME,prop_type:entryMetric(prop.METRIC),line:prop.DK_LINE,lean,odds,ai_tier:'LEAN',source:'DK',prop})})});return {game,candidates}}
+function buildCandidatePool(gameId){const games=getEntryGames();const game=games.find(g=>g.id===gameId);if(!game)return {game:null,candidates:[]};const roster=entryRosterRows().filter(r=>r.id===gameId);const playerNames=new Set(roster.map(r=>normalizePlayerName(r.player)));const candidates=[];const seenAI=new Set();entryLatestPicks().forEach(p=>{const g=entryGameFromText(p.game||p.GAME||p.matchup||p.MATCHUP);let inGame=g&&g.id===gameId;if(!inGame&&playerNames.has(normalizePlayerName(p.player)))inGame=true;if(!inGame)return;const prop=entryFindProp(p.player,p.prop_type,p.line);if(!prop)return;const lean=String(p.lean||'OVER').toUpperCase()==='UNDER'?'UNDER':'OVER';const odds=lean==='OVER'?prop.OVER_ODDS:prop.UNDER_ODDS;if(!odds)return;const key=`${normalizePlayerName(p.player)}|${entryMetric(p.prop_type)}|${lean}`;seenAI.add(key);candidates.push({player:p.player,prop_type:entryMetric(p.prop_type),line:p.line||prop.DK_LINE,lean,odds,ai_tier:normalizeConfidence(p.confidence),source:'Engine',prop})});(st.props||[]).forEach(prop=>{if(!playerNames.has(normalizePlayerName(prop.PLAYER_NAME)))return;['OVER','UNDER'].forEach(lean=>{const odds=lean==='OVER'?prop.OVER_ODDS:prop.UNDER_ODDS;if(!odds)return;const key=`${normalizePlayerName(prop.PLAYER_NAME)}|${entryMetric(prop.METRIC)}|${lean}`;if(seenAI.has(key))return;candidates.push({player:prop.PLAYER_NAME,prop_type:entryMetric(prop.METRIC),line:prop.DK_LINE,lean,odds,ai_tier:'LEAN',source:'DK',prop})})});return {game,candidates}}
 function scoreCandidate(c){const tier=normalizeConfidence(c.ai_tier||'LEAN');const tierWeight=GAME_ENTRY_TIER_WEIGHTS[tier]||GAME_ENTRY_TIER_WEIGHTS.LEAN;const wlb=entryPerfWLB(c.prop_type);return {...c,ai_tier:tier,tier_weight:tierWeight,wlb,leg_score:tierWeight*wlb}}
 function selectTopN(candidates,n){const sorted=candidates.map(scoreCandidate).sort((a,b)=>b.leg_score-a.leg_score);const used=new Set(),perPlayer=new Map(),out=[];for(const c of sorted){const playerKey=normalizePlayerName(c.player),key=`${playerKey}|${entryMetric(c.prop_type)}`;if(used.has(key))continue;if((perPlayer.get(playerKey)||0)>=GAME_ENTRY_MAX_LEGS_PER_PLAYER)continue;used.add(key);perPlayer.set(playerKey,(perPlayer.get(playerKey)||0)+1);out.push(c);if(out.length>=n)break}return out}
 function entryAmericanToDecimal(odds){const o=Number(String(odds).replace(/[^0-9+\-.]/g,''));if(!Number.isFinite(o)||o===0)return 1;return o>0?1+o/100:1+100/Math.abs(o)}
@@ -738,8 +759,10 @@ function renderReferenceFootnote(prop){const ref=mbField(prop,'REFERENCE_BOOK');
 function renderPropBestBookBlock(prop){if(!prop)return "";const over=renderBestBookPill(prop,'OVER'),under=renderBestBookPill(prop,'UNDER'),alt=renderAltLineFlag(prop),ref=renderReferenceFootnote(prop);const top=[over,under,alt].filter(Boolean).join(" ");if(!top&&!ref)return "";return `<div class="best-book-block" style="display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;align-items:center">${top}${ref?`<div style="flex-basis:100%">${ref}</div>`:""}</div>`}
 function renderPropBestBookTableRow(prop,colspan=7){const block=renderPropBestBookBlock(prop);return block?`<tr class="best-book-row"><td colspan="${colspan}" style="text-align:left;padding:0 8px 8px;border-top:0">${block}</td></tr>`:""}
 function renderBestBookLine(prop,lean){const b=getBestBookForLean(prop,lean);if(!b)return "";const book=formatBookName(b.book);const oddsText=typeof fmtOdds==="function"?fmtOdds(b.odds):String(b.odds);const delta=b.delta!==null&&!b.isDK&&Math.abs(b.delta)>0.05?` <span style="font-weight:800">(${b.delta>0?"+":""}${b.delta.toFixed(1)}pp vs DK${b.delta>=3?" ⭐":""})</span>`:"";const color=b.isDK?"var(--ink-muted)":MULTI_BOOK_ACCENT;return `<div class="best-book-line" style="margin-top:5px;font-size:10px;color:${color};font-weight:700">🏪 Best: ${book} @ ${oddsText}${delta}</div>`}
-function bestBookKeyForLean(prop,lean){const b=getBestBookForLean(prop,lean);return b?formatBookName(b.book):""}
-function renderCrossBookWarning(legs){const books=[...new Set((legs||[]).map(l=>bestBookKeyForLean(l.prop,l.lean)).filter(Boolean))];return books.length>=2?`<div class="cross-book-warning" style="margin-top:6px;font-size:10px;color:#fbbf24;background:#f59e0b14;border:1px solid #f59e0b44;border-radius:6px;padding:6px">⚠️ Best book differs across legs (${books.join(", ")}). Single-book parlay may not match leg-by-leg EV.</div>`:""}
+function renderCrossBookWarning(legs){
+  const books=[...new Set(legs.map(x=>formatBookName(x.book)))];
+  return books.length>1?`<div class="cross-book-warning">Different books: ${esc(books.join(', '))}. These prices may not be available together.</div>`:'';
+}
 
 function renderStatsView(){const w=st.statsTimeWindow||'last_30d';const rows=typeof getMemo==='function'?getMemo('statsRows:'+w,()=>st.pickPerformance||[]):(st.pickPerformance||[]);let html=renderTimeWindowSelector(w);if(!rows.length)return html+`<div class="empty" style="padding:40px 20px;text-align:center">📊 Stats unavailable — Pick Performance data will appear after the next grader run.</div>`;if(!statsRowsForWindow(rows,w).length)return html+`<div class="empty" style="padding:40px 20px;text-align:center">No Pick Performance rows for ${statsWindowLabel(w)}.</div>`;const updated=rows.map(r=>statField(r,'LAST_UPDATED')).filter(Boolean).sort().pop()||'';html+=renderDriftAlerts(rows);html+=renderOverallCard(rows,w);html+=renderTierBreakdown(rows,w);html+=renderLeanBreakdown(rows,w);html+=renderCLVSummary(rows,w);html+=renderPropTypeList(rows,w,'best');html+=renderPropTypeList(rows,w,'worst');html+=`<div class="timestamp">Data through ${esc(updated||'latest grader run')} · Updated daily after grader run</div>`;return html}
 
@@ -818,7 +841,7 @@ function render(){
   let propsHTML="";
   if(pProps.length>0){propsHTML=`<div class="section"><div class="label">🎲 DraftKings Props</div>${pProps.map(p=>`<div class="prop-card" style="display:block"><div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start"><div class="prop-left"><div class="prop-metric">${p.METRIC}</div><div class="prop-line">${p.DK_LINE}</div></div><div class="prop-right"><div class="prop-odds prop-over">O ${fmtOdds(p.OVER_ODDS)}</div><div class="prop-odds prop-under">U ${fmtOdds(p.UNDER_ODDS)}</div></div></div>${renderPropBestBookBlock(p)}</div>`).join("")}</div>`}
   let pickBanner="";
-  if(pPick){const c=pPick.confidence||"",cls=c==="SMASH"?"smash":c==="STRONG"?"strong":"lean";pickBanner=`<div class="section"><div class="card" style="border-left:3px solid ${c==="SMASH"?"#22c55e":"#3b82f6"}"><div class="card-title">🤖 AI Pick</div><div style="display:flex;align-items:center;gap:8px;margin-top:4px"><div class="pick-type">${pPick.prop_type||""}</div><div class="pick-lean ${(pPick.lean||"").toLowerCase()}">${pPick.lean||""} ${pPick.line||""}</div><div class="pick-conf ${cls}">${c}</div></div><div class="pick-rationale">${esc(pPick.rationale||"")}</div></div></div>`}
+  if(pPick){const c=pPick.confidence||"",cls=c==="SMASH"?"smash":c==="STRONG"?"strong":"lean";pickBanner=`<div class="section"><div class="card" style="border-left:3px solid ${c==="SMASH"?"#22c55e":"#3b82f6"}"><div class="card-title">Engine Pick</div><div style="display:flex;align-items:center;gap:8px;margin-top:4px"><div class="pick-type">${pPick.prop_type||""}</div><div class="pick-lean ${(pPick.lean||"").toLowerCase()}">${pPick.lean||""} ${pPick.line||""}</div><div class="pick-conf ${cls}">${c}</div></div><div class="pick-rationale">${esc(pPick.rationale||"")}</div></div></div>`}
 
   // Game log
   let logHTML="";
@@ -840,7 +863,7 @@ function render(){
       <button class="sub-tab ${st.picksView==='shortlist'?'active':''}" onclick="switchPicksView('shortlist')">Tonight’s Shortlist</button>
       <div class="sub-tab ${st.picksView==="bets"?"active":""}" onclick="switchPicksView('bets')">Historical Signals</div>
       <div class="sub-tab ${st.picksView==="slips"?"active":""}" onclick="switchPicksView('slips')">🎫 Slips</div>
-      <div class="sub-tab ${st.picksView==="picks"?"active":""}" onclick="switchPicksView('picks')">🤖 AI Picks</div>
+      <div class="sub-tab ${st.picksView==="picks"?"active":""}" onclick="switchPicksView('picks')">Engine Picks</div>
       <div class="sub-tab ${st.picksView==="draft"?"active":""}" onclick="switchPicksView('draft')">🏒 Draft</div>
       <div class="sub-tab ${st.picksView==="streaks"?"active":""}" onclick="switchPicksView('streaks')">🔥 Streaks</div>
       <div class="sub-tab ${st.picksView==="due"?"active":""}" onclick="switchPicksView('due')">🧊 Due</div>
@@ -848,42 +871,32 @@ function render(){
     <div class="sub-tab ${st.picksView==="parlays"?"active":""}" onclick="switchPicksView('parlays')">🎯 Parlays</div>
       <div class="sub-tab ${st.picksView==="props"?"active":""}" onclick="switchPicksView('props')">🎲 Props</div>
     </div>`;
-    const picksIntro=subTabs+renderConvergenceHTML();
+    const engineView=['shortlist','slips','picks'].includes(st.picksView);
+    const picksIntro=engineView?subTabs:subTabs+renderConvergenceHTML();
 
     if(st.picksView==="shortlist")picksHTML=subTabs+rrShortlist();
     else if(st.picksView==="bets"){
-      const allBets=getBestBets();const posEV=allBets.filter(b=>b.edge>0);const elite=posEV.filter(b=>b.edge>=0.15);const strong=posEV.filter(b=>b.edge>=0.08&&b.edge<0.15);
-      picksHTML=picksIntro;if(!allBets.length)picksHTML+=`<div class="no-data" style="padding:40px;text-align:center">No props for +EV analysis. Run engine first.</div>`;
-      else{picksHTML+=`<div class="bet-summary"><div class="bs-card"><div class="bs-val">${posEV.length}</div><div class="bs-lbl">+EV PROPS</div></div><div class="bs-card"><div class="bs-val" style="color:#ef4444">${elite.length}</div><div class="bs-lbl">ELITE (15%+)</div></div><div class="bs-card"><div class="bs-val" style="color:var(--accent)">${strong.length}</div><div class="bs-lbl">STRONG (8%+)</div></div><div class="bs-card"><div class="bs-val" style="color:var(--ink-muted)">${allBets.length}</div><div class="bs-lbl">ANALYZED</div></div></div>`;
-        picksHTML+=`<div style="padding:0 16px 4px;color:var(--ink-muted);font-size:10px">Edge = hit rate − DK implied probability. Min 3 games.</div><div class="cards-grid">`;
-        picksHTML+=posEV.slice(0,40).map(b=>{const ep=(b.edge*100).toFixed(1),hr=(b.hitRate*100).toFixed(0),ip=(b.impliedProb*100).toFixed(0);const cls=b.edge>=0.15?"elite":b.edge>=0.08?"strong":"mid";const badges=riskBadges(b.name,b.isG,{showLimited:false});
-          const matchupMeta=b.isG?`${esc(b.team)} vs ${esc(b.opp)}${b.starterStatus?` · ${esc(b.starterStatus)}`:""}`:`${esc(b.team)} vs ${esc(b.opp)} · vs ${esc(b.goalie||"TBD")}${b.goalieStatus?` (${esc(b.goalieStatus)})`:""}`;
-          const vegasMeta=[b.moneyline?`ML ${b.moneyline}`:"",b.impliedTotal?`ITT ${b.impliedTotal}`:"",`${b.hits}/${b.total} games`].filter(Boolean).join(" · ");
-          const locked=getLockInfo(b.name,b.isG).started;
-          return`<div class="bet-card ${cls}${locked?" locked-card":""}" style="cursor:pointer;border-color:${b.lean==="OVER"?"#22c55e":"#ef4444"}" onclick="streakToDash('${esc(b.name)}')"><div class="bet-left"><div class="bet-name">${b.isG?`🥅 `:""}${playerLink(b.name)}${badges}${lockBadge(b.name,b.isG)}</div><div class="bet-meta">${matchupMeta}</div><div class="bet-meta">${vegasMeta}</div><div class="bet-prop"><span class="prop-metric" style="font-size:10px">${b.metric}</span><span class="${b.lean==="OVER"?"prop-over":"prop-under"}" style="font-weight:700;font-size:13px">${b.lean} ${b.dkLine}</span><span style="color:var(--accent-soft);font-size:11px">${fmtOdds(b.odds)}</span><span class="ev-badge ev-pos ev-big ${b.returning||locked?"muted-risk":""}">+${ep}% EV</span></div>${renderBestBookLine(b.prop,b.lean)}<div class="bet-bar ${b.returning||locked?"muted-risk":""}"><div class="bet-bar-fill" style="width:${hr}%;background:${b.edge>=0.15?"#ef4444":b.edge>=0.08?"#22c55e":"#f59726"}"></div></div><div style="display:flex;justify-content:space-between;margin-top:3px;font-size:9px;color:var(--ink-muted)"><span>You: ${hr}%</span><span>DK: ${ip}%</span></div></div><div class="bet-right"><div class="bet-edge pos ${b.returning||locked?"muted-risk":""}">+${ep}%</div><div class="bet-sub">${locked?"started":b.returning?"reduced":"edge"}</div></div></div>`}).join("")+`</div>`}
+      const signalsTabs=`<div class="rr-toolbar">
+        <button aria-pressed="${!st.signalGaps}" onclick="st.signalGaps=false;render()">Market history</button>
+        <button aria-pressed="${!!st.signalGaps}" onclick="st.signalGaps=true;render()">Positive gaps</button></div>`;
+      picksHTML=picksIntro+signalsTabs+workloadResearchHTML();
+      if(!st.signalGaps)picksHTML+=rrHistoricalSignals();
+      else{
+        const allBets=getBestBets();const positiveGaps=allBets.filter(b=>b.edge>0);const elite=positiveGaps.filter(b=>b.edge>=0.15);const strong=positiveGaps.filter(b=>b.edge>=0.08&&b.edge<0.15);
+        if(!allBets.length)picksHTML+=`<div class="no-data" style="padding:40px;text-align:center">No historical market comparisons available.</div>`;
+        else{picksHTML+=`<div class="bet-summary"><div class="bs-card"><div class="bs-val">${positiveGaps.length}</div><div class="bs-lbl">POSITIVE GAPS</div></div><div class="bs-card"><div class="bs-val" style="color:#ef4444">${elite.length}</div><div class="bs-lbl">15+ PTS</div></div><div class="bs-card"><div class="bs-val" style="color:var(--accent)">${strong.length}</div><div class="bs-lbl">8 TO &lt;15 PTS</div></div><div class="bs-card"><div class="bs-val" style="color:var(--ink-muted)">${allBets.length}</div><div class="bs-lbl">ANALYZED</div></div></div>`;
+          picksHTML+=`<div style="padding:0 16px 4px;color:var(--ink-muted);font-size:10px">Historical hit rate minus the reference price’s implied probability, in percentage points. At least three games. Not a forecast.</div><div class="cards-grid">`;
+          picksHTML+=positiveGaps.slice(0,40).map(b=>{const ep=(b.edge*100).toFixed(1),hr=(b.hitRate*100).toFixed(0),ip=(b.impliedProb*100).toFixed(0);const cls=b.edge>=0.15?"elite":b.edge>=0.08?"strong":"mid";const badges=riskBadges(b.name,b.isG,{showLimited:false});
+            const matchupMeta=b.isG?`${esc(b.team)} vs ${esc(b.opp)}${b.starterStatus?` · ${esc(b.starterStatus)}`:""}`:`${esc(b.team)} vs ${esc(b.opp)} · vs ${esc(b.goalie||"TBD")}${b.goalieStatus?` (${esc(b.goalieStatus)})`:""}`;
+            const vegasMeta=[b.moneyline?`ML ${b.moneyline}`:"",b.impliedTotal?`ITT ${b.impliedTotal}`:"",`${b.hits}/${b.total} games`].filter(Boolean).join(" · ");
+            const locked=getLockInfo(b.name,b.isG).started;
+            return`<div class="bet-card ${cls}${locked?" locked-card":""}" style="cursor:pointer;border-color:${b.lean==="OVER"?"#22c55e":"#ef4444"}" onclick="streakToDash('${esc(b.name)}')"><div class="bet-left"><div class="bet-name">${b.isG?`🥅 `:""}${playerLink(b.name)}${badges}${lockBadge(b.name,b.isG)}</div><div class="bet-meta">${matchupMeta}</div><div class="bet-meta">${vegasMeta}</div><div class="bet-prop"><span class="prop-metric" style="font-size:10px">${b.metric}</span><span class="${b.lean==="OVER"?"prop-over":"prop-under"}" style="font-weight:700;font-size:13px">${b.lean} ${b.dkLine}</span><span style="color:var(--accent-soft);font-size:11px">${fmtOdds(b.odds)}</span><span class="ev-badge ev-pos ev-big ${b.returning||locked?"muted-risk":""}">+${ep} pp</span></div>${renderBestBookLine(b.prop,b.lean)}<div class="bet-bar ${b.returning||locked?"muted-risk":""}"><div class="bet-bar-fill" style="width:${hr}%;background:${b.edge>=0.15?"#ef4444":b.edge>=0.08?"#22c55e":"#f59726"}"></div></div><div style="display:flex;justify-content:space-between;margin-top:3px;font-size:9px;color:var(--ink-muted)"><span>History: ${hr}%</span><span>Implied: ${ip}%</span></div></div><div class="bet-right"><div class="bet-edge pos ${b.returning||locked?"muted-risk":""}">+${ep} pp</div><div class="bet-sub">${locked?"started":b.returning?"reduced":"gap"}</div></div></div>`}).join("")+`</div>`}
 
+      }
     }else if(st.picksView==="slips"){
-      const r=getSmartSlips();picksHTML=picksIntro;
-      if(!r.legs.length)picksHTML+=`<div class="no-data" style="padding:40px;text-align:center">No +EV props for slips.</div>`;
-      else{const slips=st.slipLegs==="3"?r.slips3:st.slipLegs==="4"?r.slips4:r.slips5;const pay={"3":"6x","4":"10x","5":"20x"};
-        picksHTML+=`<div class="bet-summary"><div class="bs-card"><div class="bs-val">${r.legs.length}</div><div class="bs-lbl">ELIGIBLE</div></div><div class="bs-card"><div class="bs-val" style="color:var(--accent)">${r.legs.filter(l=>l.hasAI).length}</div><div class="bs-lbl">AI-BACKED</div></div><div class="bs-card"><div class="bs-val" style="color:#ffaa00">${r.legs.filter(l=>l.hasStreak).length}</div><div class="bs-lbl">ON STREAKS</div></div><div class="bs-card"><div class="bs-val" style="color:#fda4af">${r.legs.filter(l=>l.hasAIConflict).length}</div><div class="bs-lbl">AI CONFLICTS</div></div><div class="bs-card"><div class="bs-val" style="color:var(--accent-soft)">${pay[st.slipLegs]}</div><div class="bs-lbl">PAYOUT</div></div></div>`;
-        picksHTML+=`<div class="slip-controls"><span style="color:var(--ink-muted);font-size:11px">Legs:</span><div class="pf-btn ${st.slipLegs==="3"?"active":""}" onclick="setSlipLegs('3')">3-Leg</div><div class="pf-btn ${st.slipLegs==="4"?"active":""}" onclick="setSlipLegs('4')">4-Leg</div><div class="pf-btn ${st.slipLegs==="5"?"active":""}" onclick="setSlipLegs('5')">5-Leg</div></div>`;
-        if(!slips.length)picksHTML+=`<div class="no-data" style="padding:20px;text-align:center">Not enough legs.</div>`;
-        else picksHTML+=slips.map((s,i)=>{const best=i===0;return`<div class="slip-card ${best?"best":""}"><div class="slip-header"><span class="slip-rank">${best?"⭐ BEST":"#"+(i+1)} · ${st.slipLegs}-LEG</span><span class="slip-score">${s.score.toFixed(1)} pts</span></div><div class="slip-legs">${s.legs.map(l=>{const locked=getLockInfo(l.name,l.isG).started;return`<div class="slip-leg${locked?" locked-card":""}"><span class="slip-leg-team">${esc(l.team)}</span><div style="flex:1;min-width:0"><span class="slip-leg-name">${l.isG?`🥅 `:""}${playerLink(l.name)}</span>${lockBadge(l.name,l.isG)}${l.aiDisagreementText?`<div style="font-size:9px;color:${l.aiConflictLevel==="strong"?"#fda4af":"#fde68a"};margin-top:2px">${esc(l.aiDisagreementText)}</div>`:""}${renderBestBookLine(l.prop,l.lean)}</div><div class="slip-leg-prop"><span class="slip-leg-metric">${l.metric}</span><span class="slip-leg-lean ${l.lean.toLowerCase()}">${l.lean} ${l.dkLine}</span><span class="slip-leg-edge">+${(l.edge*100).toFixed(0)}%</span></div></div>`}).join("")}</div>${(s.legs.some(l=>l.signals.length)||s.slipTags?.length)?`<div class="slip-tags">${[...new Set([...(s.slipTags||[]),...s.legs.flatMap(l=>l.signals)])].slice(0,5).map(sg=>`<span class="slip-tag">${sg}</span>`).join("")}</div>`:""}${renderCrossBookWarning(s.legs)}<div class="slip-meta"><span>Avg edge: +${(s.avgEdge*100).toFixed(1)}%</span><span>Avg hit: ${(s.avgHitRate*100).toFixed(0)}%</span><span>${s.teams.length} teams</span></div></div>`}).join("")}
-
+      picksHTML=subTabs+renderEngineSlips();
     }else if(st.picksView==="picks"){
-      const latestDate=getLatestPickDate();
-      const latestRun=getLatestPickRun();
-    const todayPicks=st.picks.filter(p=>normalizeDate(p.DATE||p.date)===latestDate&&toNum(p.RUN_NUMBER||p.run_number||0)===latestRun&&workloadAllowsSide(p.player,p.lean,['SV','GA','G_W'].includes(p.prop_type),p.prop_type));
-      const pickGuard=st.pickGuard;
-      if(!todayPicks.length)picksHTML=picksIntro+renderPickGuard(pickGuard)+`<div class="no-data" style="padding:40px;text-align:center">No AI picks today.</div>`;
-      else{const smash=todayPicks.filter(p=>normalizeConfidence(p.confidence)==="SMASH").length;const hits=todayPicks.filter(p=>{const h=(p.HIT||"").toString().toUpperCase();return h==="YES"||h==="TRUE"}).length;const miss=todayPicks.filter(p=>{const h=(p.HIT||"").toString().toUpperCase();return h==="NO"||h==="FALSE"}).length;const tracked=hits+miss;
-        picksHTML=picksIntro+renderPickGuard(pickGuard)+`<div class="picks-summary"><div class="ps-card"><div class="ps-val">${todayPicks.length}</div><div class="ps-lbl">PICKS</div></div><div class="ps-card"><div class="ps-val">${smash}</div><div class="ps-lbl">SMASH</div></div>${tracked?`<div class="ps-card"><div class="ps-val" style="color:${hits>=miss?"#22c55e":"#ef4444"}">${hits}-${miss}</div><div class="ps-lbl">RECORD</div></div>`:`<div class="ps-card"><div class="ps-val" style="color:var(--ink-muted)">—</div><div class="ps-lbl">RECORD</div></div>`}</div><div class="cards-grid">`;
-        picksHTML+=todayPicks.map(pk=>{const c=normalizeConfidence(pk.confidence),cls=c==="SMASH"?"smash":c==="STRONG"?"strong":"";const h=(pk.HIT||"").toString().toUpperCase();const hasR=pk.ACTUAL_STAT!=null&&pk.ACTUAL_STAT!==""&&!isNaN(pk.ACTUAL_STAT);const isG=(pk.prop_type||"").startsWith("G_")||pk.prop_type==="SV"||pk.prop_type==="GA"||pk.prop_type==="G_W";const flags=getSampleFlags(pk.player,isG);const badges=riskBadges(pk.player,isG);let rHTML="";if(hasR||h){const rC=h==="YES"||h==="TRUE"?"result-hit":"result-miss";const rL=h==="YES"||h==="TRUE"?"✅ HIT":h==="NO"||h==="FALSE"?"❌ MISS":"⏳";rHTML=`<div class="pick-result"><span class="result-badge ${rC}">${rL}</span>${hasR?`<span class="result-actual">Actual: ${pk.ACTUAL_STAT}</span>`:""}</div>`}
-          const locked=getLockInfo(pk.player,isG).started;
-          const pickProp=findPropForPick(pk.player,pk.prop_type,pk.line);
-          return`<div class="pick-card ${cls}${locked?" locked-card":""}"><div><span class="pick-rank">#${pk.rank||"—"}</span><span class="pick-player">${playerLink(pk.player)}${badges}${lockBadge(pk.player,isG)}</span></div><div class="pick-matchup">${esc(pk.game||"")}</div><div class="pick-prop"><div class="pick-type">${pk.prop_type||""}</div><div class="pick-lean ${(pk.lean||"").toLowerCase()}">${pk.lean||""} ${pk.line||""}</div><div class="pick-conf ${cls}">${c||"LEAN"}</div></div>${renderBestBookLine(pickProp,pk.lean)}${pk.rationale?`<div class="pick-rationale">"${esc(pk.rationale)}"</div>`:""}${flags.returning?`<div class="risk-subnote">Returning from absence — season averages may not reflect current form.</div>`:""}${rHTML}</div>`}).join("")+`</div>`}
-
+      picksHTML=subTabs+renderEnginePicks();
     }else if(st.picksView==="streaks"){
       const all=getStreaks();const fil=st.streakFilter==="all"?all:st.streakFilter==="skt"?all.filter(s=>s.propType==="skt"):all.filter(s=>s.propType==="gol");
       picksHTML=picksIntro;if(!fil.length)picksHTML+=`<div class="no-data" style="padding:40px;text-align:center">No active streaks.</div>`;
@@ -1007,7 +1020,7 @@ function render(){
   ${renderDailySlate()}
   <div class="page ${activeTab==="dashboard"?"active":""}">${activeTab==="dashboard"?rrDashboard():""}</div>
   <div class="page ${activeTab==="gamelog"?"active":""}">${logHTML}</div>
-  <div class="page ${activeTab==="picks"?"active":""}">${workloadResearchHTML()}${picksHTML}</div>
+  <div class="page ${activeTab==="picks"?"active":""}">${picksHTML}</div>
   <div class="page ${activeTab==="stats"?"active":""}">${activeTab==="stats"?rrPerformanceView():""}</div>
   <div class="page ${activeTab==="entry"?"active":""}">${activeTab==="entry"?rrBuilder():""}</div>
   <div class="page ${activeTab==="lookup"?"active":""}">${activeTab==="lookup"?rrLookup():""}</div>
