@@ -58,7 +58,8 @@ def write_rows(book, tab, rows, columns):
             raise
         sheet = book.add_worksheet(title=tab, rows=max(100, len(rows)+1), cols=len(columns))
     old_count = sheet.row_count
-    sheet.resize(rows=max(old_count, len(rows)+1), cols=max(sheet.col_count, len(columns)))
+    if old_count < len(rows)+1 or sheet.col_count < len(columns):
+        sheet.resize(rows=max(old_count, len(rows)+1), cols=max(sheet.col_count, len(columns)))
     sheet.update(range_name='A1', values=[columns]+[[r.get(c, '') for c in columns] for r in rows],
                  value_input_option='RAW')
     if old_count > len(rows)+1:
@@ -307,11 +308,8 @@ def run_report(book, now, fetch=None):
 
 
 def main():
-    import gspread
-    from google.oauth2.service_account import Credentials
-    credentials = Credentials.from_service_account_info(json.loads(os.environ['GOOGLE_SERVICE_ACCOUNT_JSON']),
-        scopes=['https://www.googleapis.com/auth/spreadsheets'])
-    book = gspread.authorize(credentials).open_by_key('1OpER7aRmMFWyxMONdg_LqiyQ47cA3dWRSR8UEQH8FIM')
+    from nhl_sheets import open_report_book
+    book = open_report_book()
     details, daily = run_report(book, datetime.now(timezone.utc))
     print(json.dumps({'mode': MODE, 'identities': len(details), 'days': len(daily), 'recommendation_allowed': False}))
 

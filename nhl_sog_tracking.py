@@ -184,11 +184,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--correct-eichel',action='store_true')
     args=parser.parse_args()
-    import gspread
-    from google.oauth2.service_account import Credentials
-    creds=Credentials.from_service_account_info(json.loads(os.environ['GOOGLE_SERVICE_ACCOUNT_JSON']),
-        scopes=['https://www.googleapis.com/auth/spreadsheets'])
-    book=gspread.authorize(creds).open_by_key('1OpER7aRmMFWyxMONdg_LqiyQ47cA3dWRSR8UEQH8FIM')
+    from nhl_sheets import open_report_book
+    book = open_report_book()
     if args.correct_eichel:
         correct_eichel(book)
         return

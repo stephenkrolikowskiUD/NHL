@@ -301,11 +301,8 @@ def report(captures, now, fetch=fetch_final_input, final_boxes=None, refresh_cac
 
 
 def main():
-    import gspread
-    from google.oauth2.service_account import Credentials
-    credentials = Credentials.from_service_account_info(json.loads(os.environ['GOOGLE_SERVICE_ACCOUNT_JSON']),
-        scopes=['https://www.googleapis.com/auth/spreadsheets'])
-    book = gspread.authorize(credentials).open_by_key('1OpER7aRmMFWyxMONdg_LqiyQ47cA3dWRSR8UEQH8FIM')
+    from nhl_sheets import open_report_book
+    book = open_report_book()
     now = datetime.now(timezone.utc)
     status = dict(MODE=MODE, POLICY=POLICY, CHECKED_AT=now.isoformat(), STATUS='BUILDING', RECOMMENDATION_ALLOWED=False)
     write_rows(book, STATUS, [status], list(status))

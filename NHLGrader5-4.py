@@ -13,6 +13,7 @@ import gspread
 from google.auth import default
 from google.oauth2.service_account import Credentials
 from run_logger import RunLogger
+from nhl_sheets import GradingBook, SheetsHTTPClient
 from publication_ledger import annotate
 from nhl_research import settled_units
 from grading_evidence import identities, resolve_game, player_stats, confirmed_dnp, power_play_points
@@ -27,14 +28,14 @@ def get_gspread_client():
     if svc_json:
         creds = Credentials.from_service_account_info(json.loads(svc_json), scopes=scopes)
         print("✅ Google auth via service account env")
-        return gspread.authorize(creds)
+        return gspread.authorize(creds, http_client=SheetsHTTPClient)
     try:
         from google.colab import auth as colab_auth
         print("Authenticating with Google...")
         colab_auth.authenticate_user()
         creds, _ = default(scopes=scopes)
         print("✅ Google auth via Colab")
-        return gspread.authorize(creds)
+        return gspread.authorize(creds, http_client=SheetsHTTPClient)
     except Exception as e:
         raise RuntimeError("Google auth unavailable. Set GOOGLE_SERVICE_ACCOUNT_JSON or run in Colab.") from e
 
@@ -43,7 +44,7 @@ gc = get_gspread_client()
 SHEET_KEY = '1OpER7aRmMFWyxMONdg_LqiyQ47cA3dWRSR8UEQH8FIM'
 NHL_API = "https://api-web.nhle.com/v1"
 SNAPSHOT_DATE = "2026-05-04"
-sh = gc.open_by_key(SHEET_KEY)
+sh = GradingBook(gc.open_by_key(SHEET_KEY))
 print(f"✅ Connected to Google Sheet: {SHEET_KEY}")
 runlog = RunLogger(gc, SHEET_KEY, sport='NHL', kind='grader')
 atexit.register(runlog.finalize_and_write)

@@ -194,16 +194,17 @@ def report(captures, now, fetch=fetch_box, previous_results=(), refresh_cache=Fa
 
 
 def main():
-    import gspread
-    from google.oauth2.service_account import Credentials
-    creds=Credentials.from_service_account_info(json.loads(os.environ['GOOGLE_SERVICE_ACCOUNT_JSON']),
-        scopes=['https://www.googleapis.com/auth/spreadsheets'])
-    book=gspread.authorize(creds).open_by_key('1OpER7aRmMFWyxMONdg_LqiyQ47cA3dWRSR8UEQH8FIM')
+    from nhl_sheets import open_report_book
+    book = open_report_book()
     now=datetime.now(timezone.utc)
     status=dict(MODE=MODE,CHECKED_AT=now.isoformat(),STATUS='BUILDING',RECOMMENDATION_ALLOWED=False)
     write_rows(book,STATUS,[status],list(status))
     try:
-        rows,summary=report(read_rows(book,HISTORY),now,previous_results=read_rows(book,DETAIL),
+        history = read_rows(book, HISTORY)
+        previous = read_rows(book, DETAIL)
+        if not history and previous:
+            raise RuntimeError('Missing SOG study captures; retaining previous results')
+        rows,summary=report(history,now,previous_results=previous,
                             refresh_cache=os.getenv('NHL_SOG_REFRESH_FINALS')=='1')
         # Preserve a stable empty-table schema before the first engine capture.
         write_rows(book,DETAIL,rows,list(rows[0]) if rows else ['MODE','POLICY','SAMPLE_KEY','RECOMMENDATION_ALLOWED'])
