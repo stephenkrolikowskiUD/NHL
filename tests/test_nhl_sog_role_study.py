@@ -21,7 +21,7 @@ def fixture():
         'RUN_ID':'role-before','OBSERVATION_ID':'previous','OBSERVED_ROLE':'F3'}
     sheet.rows=[current,previous]
     candidate=dict(prop_type='SOG',lean='UNDER',player='Test Player',team='BOS',line=2.5,
-        PICK_ODDS=-110,PICK_BOOK='book',PRICE_CAPTURED_AT=NOW.isoformat(),WORKLOAD_RECENT_MIN=18,
+        PICK_ODDS=-110,PICK_BOOK='book',QUOTE_TIME=NOW.isoformat(),WORKLOAD_RECENT_MIN=18,
         WORKLOAD_EARLIER_MIN=18,WORKLOAD_STATUS='UNKNOWN')
     schedule=[dict(GAME_ID='10',GAME_DATE='2026-12-04',HOME='BOS',AWAY='COL',COMMENCE_TIME=START)]
     roster=[dict(id=123,player_name='Test Player',team_abbr='BOS')]
@@ -57,7 +57,7 @@ class StudyTests(unittest.TestCase):
         book,p,s,r=fixture()
         self.assertEqual(capture(book,[p],s,r,NOW+timedelta(minutes=91),'late'),[])
         for quote in [NOW+timedelta(minutes=1),NOW-timedelta(hours=3)]:
-            self.assertEqual(capture(book,[{**p,'PRICE_CAPTURED_AT':quote.isoformat()}],s,r,NOW,'bad'),[])
+            self.assertEqual(capture(book,[{**p,'QUOTE_TIME':quote.isoformat()}],s,r,NOW,'bad'),[])
 
     def test_missing_roles_retained_unknown_not_backfilled(self):
         book,p,s,r=fixture();book.sheets['Free_Role_History'].rows=[]

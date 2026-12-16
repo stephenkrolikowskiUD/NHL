@@ -88,7 +88,7 @@ class NHLRoleFeedTests(unittest.TestCase):
         roster, logs = attach([dict(player_name='Player 1', team_abbr='BOS', player_type='skater')],
                               logs, records, '2026-11-30', 'NHL')
         props = [dict(PLAYER_NAME='Player 1', METRIC='SOG', DK_LINE=2.5, OVER_ODDS=-110,
-                      UNDER_ODDS=-110, BOOK='draftkings', LAST_UPDATED='2026-11-30')]
+                      UNDER_ODDS=-110, BOOK='draftkings', QUOTE_TIME=self.now.isoformat())]
         rows = rank_market_candidates(props, roster, logs, self.starts, self.now, '20262027')
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['WORKLOAD_STATUS'], 'STABLE')

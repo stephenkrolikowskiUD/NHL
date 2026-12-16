@@ -18,7 +18,7 @@ run(`
   st.slateStatus={SLATE_DATE:easternTodayISO(),GAME_COUNT:1,STATUS:'READY'};
   st.tonight=[{player_name:st.player,team_abbr:'BOS',position:'C',opp_abbr_tonight:'NYR',SLATE_DATE:easternTodayISO(),COMMENCE_TIME:new Date(Date.now()+3600000).toISOString()}];
   st.gameLogs=Array.from({length:12},(_,i)=>({player_name:st.player,team_abbr:'BOS',opp_abbr:i%2?'MTL':'NYR',home_away:i%3?'Away':'Home',game_date:new Date(Date.now()-(i+1)*864e5).toISOString().slice(0,10),SEASON_ID:rrSeason(),GAME_TYPE:2,PTS:i===4?'':i%4,G:i%2,A:1,SOG:2+i%4,HITS:1,BLK:0,TOI:'20:30'}));
-  st.props=[{PLAYER_NAME:st.player,METRIC:'PTS',DK_LINE:1.5,OVER_ODDS:120,UNDER_ODDS:-140,REFERENCE_BOOK:'DraftKings',LAST_UPDATED:easternTodayISO()}];
+  st.props=[{PLAYER_NAME:st.player,METRIC:'PTS',DK_LINE:1.5,OVER_ODDS:120,UNDER_ODDS:-140,REFERENCE_BOOK:'DraftKings',QUOTE_TIME:new Date().toISOString(),LAST_UPDATED:easternTodayISO()}];
   st.dataVersion++;resetDerived();rrState().window='all';render();
 `);
 const populated=app.innerHTML;

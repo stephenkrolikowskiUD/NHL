@@ -112,7 +112,7 @@ class IceTests(unittest.TestCase):
     def data(self):
         now = datetime(2026, 12, 9, 20, tzinfo=timezone.utc)
         props = [dict(PLAYER_NAME='Test Player', METRIC='SOG', DK_LINE=2.5, OVER_ODDS=-110,
-                      UNDER_ODDS=-110, BOOK='test', LAST_UPDATED='2026-12-09T19:59:00Z')]
+                      UNDER_ODDS=-110, BOOK='test', QUOTE_TIME='2026-12-09T19:59:00Z')]
         roster = [dict(player_id=123, player_name='Test Player', team_abbr='BOS', player_type='skater')]
         logs = [dict(player_id=123, player_name='Test Player', team_abbr='BOS', SOG=3, TOI='20:00',
                      game_date=f'2026-12-{d:02}', SEASON_ID='20262027', GAME_TYPE=2) for d in range(1, 9)]
@@ -135,7 +135,7 @@ class IceTests(unittest.TestCase):
         self.assertEqual(p['base'], p['shadow'])
 
     def test_fail_closed(self):
-        for field, value in [('LAST_UPDATED', '2026-12-09T21:00:00Z'), ('OVER_ODDS', 0), ('LAST_UPDATED', '2026-12-09T19:59:00')]:
+        for field, value in [('QUOTE_TIME', '2026-12-09T21:00:00Z'), ('OVER_ODDS', 0), ('QUOTE_TIME', '2026-12-09T19:59:00')]:
             args = self.data(); args[0][0][field] = value
             self.assertEqual(snapshots(*args)[0], [])
         args = self.data(); args[1].append(dict(args[1][0]))
@@ -181,6 +181,7 @@ class IceTests(unittest.TestCase):
 
     def test_robertson_uses_same_rules_and_lower_price(self):
         args = self.data(); args[0][0].update(PLAYER_NAME='Jason Robertson', BEST_UNDER_ODDS=140, BEST_UNDER_BOOK='lower-book')
+        args[0][0]['BEST_UNDER_QUOTE_TIME'] = args[0][0]['QUOTE_TIME']
         args[1][0]['player_name'] = 'Jason Robertson'
         for row in args[2]:
             row.update(player_name='Jason Robertson', SOG=1)

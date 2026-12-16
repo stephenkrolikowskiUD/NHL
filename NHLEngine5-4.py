@@ -28,7 +28,8 @@ import numpy as np
 from google.oauth2.service_account import Credentials
 from run_logger import RunLogger
 from publication_ledger import identify, publish_receipts
-from nhl_research import (annotate_log, season_rows, season_summary, capture_pick_price,
+from nhl_research import (annotate_log, season_rows, season_summary, capture_pick_price, fresh_quote,
+                          skater_counts, needs_box, enrich_skater, observed_mean,
                           eligible_market_picks, rank_market_candidates, cap_ranked_candidates, NUMERIC_POLICY, workload_context)
 
 # ═══════════════════════════════════════════════
@@ -230,7 +231,7 @@ def clean_cell(val):
 
 def safe_upload(name, rows):
     """Upload data to a named sheet tab (overwrite)"""
-    if not rows and name != 'Under_Research':
+    if not rows and name not in ('Under_Research', 'Picks_Current'):
         print(f"  ⚠️ No data for {name}, skipping")
         return
     validate_sheet_schema(name, rows)
@@ -239,6 +240,8 @@ def safe_upload(name, rows):
     except gspread.exceptions.WorksheetNotFound:
         ws = wb.add_worksheet(title=name, rows=max(len(rows)+1, 100), cols=40)
     headers = list(dict.fromkeys(key for row in rows for key in row)) or ['player', 'prop_type', 'line', 'lean', 'WORKLOAD_DATE', 'WORKLOAD_STATUS', 'WORKLOAD_REASON', 'RECOMMENDATION_STATUS']
+    if not rows and name == 'Picks_Current':
+        headers = ['DATE', 'RUN_ID', 'rank', 'player', 'team', 'prop_type', 'line', 'lean', 'confidence', 'HIT']
     if ws.col_count < len(headers) or ws.row_count < len(rows) + 1:
         ws.resize(rows=max(ws.row_count, len(rows)+1), cols=max(ws.col_count, len(headers)))
     clean_rows = [[clean_cell(r.get(h, "")) for h in headers] for r in rows]
@@ -321,7 +324,8 @@ def load_existing_logs(sheet_name, numeric_fields):
             rec["game_date"] = normalize_date(rec.get("game_date"))
         for field in numeric_fields:
             if field in rec:
-                rec[field] = to_num(rec.get(field), 0)
+                missing = None if sheet_name == 'Skater_Game_Logs' and field in ('BLK','HITS','DK_FP','UD_FP') else 0
+                rec[field] = to_num(rec.get(field), missing)
         cleaned.append(annotate_log(rec))
     return cleaned
 
@@ -416,9 +420,11 @@ def load_boxscore_cache(sheet_name="Boxscore_Cache"):
         pid = str(row.get("playerId", "")).strip()
         if not gid or not pid:
             continue
+        counts = skater_counts(row.get('BLK'), row.get('HITS'))
+        if counts is None:
+            continue
         cache[(gid, pid)] = {
-            "BLK": int(round(to_num(row.get("BLK"), 0))),
-            "HITS": int(round(to_num(row.get("HITS"), 0))),
+            **counts,
             "FOW": int(round(to_num(row.get("FOW"), 0))),
         }
         cached_game_ids.add(gid)
@@ -432,17 +438,16 @@ def build_skater_sample_flags(skater_logs_by_player, ref_date=None):
         if not rows:
             continue
         sorted_rows = sorted(rows, key=lambda x: normalize_date(x.get("game_date", "")))
-        ud_vals = [to_num(r.get("UD_FP", 0), 0) for r in sorted_rows]
         l5_games = min(5, len(sorted_rows))
-        season_avg = sum(ud_vals) / len(ud_vals) if ud_vals else 0
-        l5_avg = sum(ud_vals[-5:]) / min(5, len(ud_vals)) if ud_vals else 0
+        season_avg = observed_mean(sorted_rows, "UD_FP")
+        l5_avg = observed_mean(sorted_rows[-5:], "UD_FP")
         game_dates = pd.to_datetime([normalize_date(r.get("game_date", "")) for r in sorted_rows], errors='coerce')
         games_last_7d = int(((game_dates >= last7_cutoff) & (game_dates <= ref_ts)).sum())
         flags[pid_key] = {
             "L5_GAMES_PLAYED": int(l5_games),
             "GAMES_LAST_7D": int(games_last_7d),
             "LIMITED_SAMPLE": l5_games < 3,
-            "RETURNING": bool(season_avg > 0 and l5_avg < (0.7 * season_avg) and games_last_7d < 4),
+            "RETURNING": bool(season_avg and l5_avg is not None and l5_avg < (0.7 * season_avg) and games_last_7d < 4),
         }
     return flags
 
@@ -885,8 +890,8 @@ for i, sk in enumerate(all_skaters, start=1):
             "A": g.get("assists", 0),
             "PTS": g.get("points", 0),
             "SOG": g.get("shots", 0),
-            "BLK": 0,   # filled in Phase B
-            "HITS": 0,  # filled in Phase B
+            "BLK": None,   # filled in Phase B
+            "HITS": None,
             "PPP": g.get("powerPlayPoints", 0) if "powerPlayPoints" in g else (g.get("powerPlayGoals", 0) + g.get("powerPlayAssists", 0) if "powerPlayGoals" in g else 0),
             "FOW": g.get("faceoffWins", g.get("faceOffWins", 0) or 0),
             "TOI": g.get("toi", "0:00"),
@@ -903,13 +908,17 @@ print(f"  ✅ Fetched {new_skater_rows} new skater game logs across {len(skater_
 
 # Phase B: fetch boxscores once per unique game, build BLK/HITS/FOW lookup
 print("\n🥊 Fetching boxscores for BLK/HITS/FOW enrichment...")
-unique_game_ids = {r["gameId"] for rows in skater_raw.values() for r in rows if r["gameId"]}
+retry_rows = [r for r in existing_skater_logs if r.get("gameId") and r.get("player_id")
+              and str(r.get("SEASON_ID")) == str(CURRENT_SEASON) and needs_box(r)]
+pending_boxes = retry_rows + [r for rows in skater_raw.values() for r in rows if r["gameId"]]
+unique_game_ids = {str(r["gameId"]) for r in pending_boxes}
 print(f"  {len(unique_game_ids)} unique games to fetch")
 
-bs_lookup, cached_game_ids = load_boxscore_cache()
+bs_lookup, _ = load_boxscore_cache()
 new_boxscore_cache_rows = []
-cached_game_count = len(unique_game_ids & cached_game_ids)
-games_to_fetch = [gid for gid in unique_game_ids if str(gid) not in cached_game_ids]
+games_to_fetch = sorted({str(r["gameId"]) for r in pending_boxes
+                         if (str(r["gameId"]), str(r["player_id"])) not in bs_lookup})
+cached_game_count = len(unique_game_ids) - len(games_to_fetch)
 if cached_game_count:
     print(f"  ♻️ Reusing cached boxscores for {cached_game_count} games")
 print(f"  🌐 Fetching {len(games_to_fetch)} uncached boxscores")
@@ -918,7 +927,7 @@ bs_fetched = 0
 bs_failed = 0
 for gid in games_to_fetch:
     bs = nhl_get(f"{NHL_API}/gamecenter/{gid}/boxscore")
-    if not bs:
+    if not bs or str(bs.get("id")) != gid or bs.get("gameState") not in ("OFF", "FINAL"):
         bs_failed += 1
         continue
     stats = bs.get("playerByGameStats", {})
@@ -927,13 +936,13 @@ for gid in games_to_fetch:
         for group in ("forwards", "defense"):
             for p in team.get(group, []) or []:
                 ppid = p.get("playerId")
-                if not ppid:
+                counts = skater_counts(p.get("blockedShots"), p.get("hits"))
+                if not ppid or counts is None or (gid, str(ppid)) in bs_lookup:
                     continue
                 cache_row = {
                     "gameId": str(gid),
                     "playerId": str(ppid),
-                    "BLK": p.get("blockedShots", 0) or 0,
-                    "HITS": p.get("hits", 0) or 0,
+                    **counts,
                     "FOW": p.get("faceoffWins", p.get("faceOffWins", 0) or 0),
                     "fetched_at": datetime.now(EASTERN).strftime("%Y-%m-%d %H:%M:%S"),
                 }
@@ -951,6 +960,8 @@ print(f"  ✅ {bs_fetched} boxscores fetched, {bs_failed} failed, {len(bs_lookup
 
 # Phase C: enrich BLK/HITS, compute DK_FP, compute rolling averages, build skater_tonight
 print("\n📊 Computing rolling averages with enriched stats...")
+for row in retry_rows:
+    enrich_skater(row, bs_lookup)
 combined_skater_logs = list(existing_skater_logs)
 existing_skater_keys = {
     (
@@ -964,23 +975,13 @@ existing_skater_keys = {
 }
 skater_tonight = []
 
-def avg(lst, key, n):
-    sl = lst[:n]
-    return round(sum(r.get(key, 0) for r in sl) / len(sl), 3) if sl else 0
-
 for sk in all_skaters:
     pid = sk["id"]
     parsed_new = skater_raw.get(pid, [])
 
     # Enrich BLK/HITS/FOW from boxscore, recompute DK_FP with real BLK
     for row in parsed_new:
-        key = (str(row["gameId"]), str(pid))
-        if key in bs_lookup:
-            row["BLK"] = bs_lookup[key]["BLK"]
-            row["HITS"] = bs_lookup[key]["HITS"]
-            row["FOW"] = bs_lookup[key].get("FOW", row.get("FOW", 0))
-        row["DK_FP"] = round(row["G"]*8.5 + row["A"]*5 + row["SOG"]*1.5 + row["BLK"]*1.3, 1)
-        row["UD_FP"] = round(row["G"]*6 + row["A"]*4 + row["PPP"]*0.5 + row["SOG"]*1 + row["HITS"]*0.5 + row["BLK"]*1, 1)
+        enrich_skater(row, bs_lookup)
         row_key = (
             str(row.get("player_id", "")),
             str(row.get("gameId", "")),
@@ -1026,7 +1027,7 @@ for sk in all_skaters:
     h2h_rows = [r for r in parsed if str(r.get("opp_abbr", "")).upper() == opp]
     most["H2H_GP"] = len(h2h_rows)
     for stat in ["G", "A", "PTS", "SOG", "BLK", "HITS", "PPP", "FOW", "UD_FP"]:
-        most[f"H2H_{stat}"] = avg(h2h_rows, stat, len(h2h_rows)) if h2h_rows else 0
+        most[f"H2H_{stat}"] = observed_mean(h2h_rows, stat) if h2h_rows else 0
 
     starter_info = starter_goalies.get(opp, {})
     if starter_info:
@@ -1224,8 +1225,8 @@ for name in set(r["player_name"] for r in skater_logs):
         continue
     sp = {"SEASON_ID": CURRENT_SEASON, "GAME_TYPE": GAME_TYPE, "player_name": name, "Home_GAMES": len(home), "Away_GAMES": len(away)}
     for stat in ["G", "A", "PTS", "SOG", "BLK", "HITS", "PPP", "FOW", "DK_FP", "UD_FP"]:
-        sp[f"{stat}_Home"] = round(sum(to_num(r.get(stat, 0), 0) for r in home) / len(home), 3) if home else 0
-        sp[f"{stat}_Away"] = round(sum(to_num(r.get(stat, 0), 0) for r in away) / len(away), 3) if away else 0
+        sp[f"{stat}_Home"] = observed_mean(home, stat) if home else 0
+        sp[f"{stat}_Away"] = observed_mean(away, stat) if away else 0
     skater_splits.append(sp)
 
 goalie_splits = []
@@ -1398,11 +1399,12 @@ DK_PLAYER_PROPS_COLUMNS = [
     'PLAYER_NAME', 'METRIC', 'DK_LINE', 'OVER_ODDS', 'UNDER_ODDS', 'BOOK',
     'REFERENCE_BOOK', 'BEST_OVER_BOOK', 'BEST_OVER_ODDS', 'BEST_OVER_DELTA_PP',
     'BEST_UNDER_BOOK', 'BEST_UNDER_ODDS', 'BEST_UNDER_DELTA_PP',
-    'ALT_LINE_AVAILABLE', 'ALT_LINE_BOOKS', 'LAST_UPDATED'
+    'ALT_LINE_AVAILABLE', 'ALT_LINE_BOOKS', 'LAST_UPDATED', 'QUOTE_TIME',
+    'BEST_OVER_QUOTE_TIME', 'BEST_UNDER_QUOTE_TIME'
 ]
 ALL_BOOKS_PROPS_COLUMNS = [
     'PLAYER_NAME', 'METRIC', 'LINE', 'BOOK', 'OVER_ODDS', 'UNDER_ODDS',
-    'OVER_IMPLIED', 'UNDER_IMPLIED', 'LAST_UPDATED'
+    'OVER_IMPLIED', 'UNDER_IMPLIED', 'LAST_UPDATED', 'QUOTE_TIME'
 ]
 
 
@@ -1546,6 +1548,7 @@ def compute_best_book_columns(df_long, timestamp_value):
 
         ref_line = float(ref['LINE'])
         same_line = grp[grp['LINE'].sub(ref_line).abs() < 1e-9].copy()
+        quote_by_book = dict(zip(same_line['BOOK'], same_line['QUOTE_TIME']))
         alt_line_books = sorted(grp[grp['LINE'].sub(ref_line).abs() >= 1e-9]['BOOK'].astype(str).unique())
         best_over_book, best_over_odds, best_over_implied, over_ties = _select_best_book(same_line, 'OVER_ODDS')
         best_under_book, best_under_odds, best_under_implied, under_ties = _select_best_book(same_line, 'UNDER_ODDS')
@@ -1575,6 +1578,9 @@ def compute_best_book_columns(df_long, timestamp_value):
             'BEST_UNDER_DELTA_PP': round(under_delta, 3) if pd.notna(under_delta) else np.nan,
             'ALT_LINE_AVAILABLE': bool(alt_line_books),
             'ALT_LINE_BOOKS': ','.join(alt_line_books),
+            'QUOTE_TIME': ref['QUOTE_TIME'],
+            'BEST_OVER_QUOTE_TIME': quote_by_book.get(best_over_book, ''),
+            'BEST_UNDER_QUOTE_TIME': quote_by_book.get(best_under_book, ''),
             'LAST_UPDATED': timestamp_value,
         })
 
@@ -1675,7 +1681,9 @@ try:
                     metric = market_mapping.get(mkt.get('key'))
                     if not metric:
                         continue
-                    all_book_rows.extend(parse_multi_book_market(mkt, metric, book_key, BINARY_PROP_MARKETS))
+                    updated = mkt.get('last_update') or bm.get('last_update')
+                    for row in parse_multi_book_market(mkt, metric, book_key, BINARY_PROP_MARKETS):
+                        all_book_rows.append(dict(row, QUOTE_TIME=updated))
         time.sleep(0.5)
 
     timestamp_props = datetime.now(EASTERN).strftime('%Y-%m-%d %I:%M %p %Z')
@@ -1688,7 +1696,10 @@ try:
         book_ct = 0 if df_all_books.empty else int((df_all_books['BOOK'] == book).sum())
         if book_ct == 0:
             print(f"  {book}: 0 props")
-    df_props, tie_notes = compute_best_book_columns(df_all_books, timestamp_props)
+    price_check = datetime.now(EASTERN)
+    fresh_books = df_all_books.loc[df_all_books['QUOTE_TIME'].map(lambda v: fresh_quote(v, price_check)).astype(bool)]
+    print(f"  {len(df_all_books) - len(fresh_books)} quotes excluded: stale or unverified sportsbook time")
+    df_props, tie_notes = compute_best_book_columns(fresh_books, timestamp_props)
     for note in tie_notes[:10]:
         print(f"  ℹ️ Best-book tie: {note}")
     if len(tie_notes) > 10:
@@ -1775,26 +1786,28 @@ archive('NHL', 'candidates-before-cap', runlog.run_id, {
 selected = cap_ranked_candidates(candidates)
 # Recheck starts immediately before constructing the publication rows.
 eligible = eligible_market_picks(selected, all_props, roster, team_start_times, datetime.now(EASTERN))
+current_board = []
 for pk in eligible:
-    pick_key = (normalize_player_name(pk['player']), pk['prop_type'], pk['lean'])
-    if pick_key in seen_pick_keys:
-        continue
-    seen_pick_keys.add(pick_key)
-    daily_picks.append({
+    current_board.append({
         **pk, 'SELECTION_POLICY': 'nhl-numeric-workload-gated-v2',
+        'RUN_ID': runlog.run_id,
         'GAME_DATE': TODAY, 'DATE': TODAY, 'SEASON_ID': CURRENT_SEASON,
         'COMMENCE_TIME': team_start_times.get(pk['team'], ''),
         'RUN_NUMBER': today_run_number,
         # One deterministic pass, not independent model agreement or daily reruns.
         'CONSENSUS_COUNT': 1, 'CONSENSUS_RUNS': '1', 'CONSENSUS_TAG': '',
         'RUN_TIME': datetime.now(EASTERN).strftime('%Y-%m-%d %I:%M %p %Z'),
-        'rank': len(daily_picks)+1, 'matchup': pk['game'],
+        'rank': len(current_board)+1, 'matchup': pk['game'],
         'reasoning': pk['rationale'], 'injury_context': 'Not modeled',
         'DATA_SOURCE': 'numeric_market_research', 'source': 'numeric_market_research',
         'CLV_OPEN_LINE': pk['line'], 'CLV_LATEST_LINE': pk['line'], 'CLV_DELTA': 0.0,
         'CLV_LAST_UPDATE': datetime.now(EASTERN).strftime('%Y-%m-%d %I:%M %p %Z'),
         'HIT': '', 'ACTUAL_STAT': '', 'RESULT': '',
     })
+    pick_key = (normalize_player_name(pk['player']), pk['prop_type'], pk['lean'])
+    if pick_key not in seen_pick_keys:
+        seen_pick_keys.add(pick_key)
+        daily_picks.append(current_board[-1].copy())
 print(f'Numerical research: {len(candidates)} eligible positive-estimate sides; {len(daily_picks)} new selections.')
 
 # ═══════════════════════════════════════════════
@@ -1814,6 +1827,16 @@ safe_upload('Under_Research', [p for p in candidates if p.get('RECOMMENDATION_ST
 safe_upload("All_Books_Props", df_all_books.to_dict('records') if not df_all_books.empty else [])
 if new_boxscore_cache_rows:
     append_upload("Boxscore_Cache", pd.DataFrame(new_boxscore_cache_rows))
+# A full snapshot drives the board; only first selections go into the grading ledger.
+publish_time = datetime.now(EASTERN)
+still_open = eligible_market_picks(current_board, all_props, roster, team_start_times, publish_time)
+open_keys = {(p['player'], p['prop_type'], p['lean']): p['rank'] for p in still_open}
+def open_rows(rows):
+    return [dict(p, rank=open_keys[key]) for p in rows
+            if (key := (p['player'], p['prop_type'], p['lean'])) in open_keys]
+current_board = open_rows(current_board)
+daily_picks = open_rows(daily_picks)
+safe_upload("Picks_Current", current_board)
 if daily_picks:
     try:
         runlog.picks_generated = len(daily_picks)
@@ -1827,11 +1850,18 @@ if daily_picks:
 # ═══════════════════════════════════════════════
 print(f"\n{'='*50}")
 safe_upload("Slate_Status", [{"SLATE_DATE": TODAY, "GAME_COUNT": len(games), "PROP_COUNT": len(all_props),
+    "PICK_COUNT": len(current_board),
     "LAST_UPDATED": datetime.now(EASTERN).isoformat(), "STATUS": "READY", "RUN_ID": runlog.run_id}])
 try:
     status_rows = wb.worksheet('Slate_Status').get_all_records()
     if len(status_rows) != 1 or status_rows[0].get('RUN_ID') != runlog.run_id:
         raise RuntimeError('Slate publication readback failed; no receipts recorded')
+    saved_board = wb.worksheet('Picks_Current').get_all_records()
+    fields = ('RUN_ID', 'rank', 'player', 'prop_type', 'lean', 'line', 'PICK_BOOK', 'PICK_ODDS', 'QUOTE_TIME')
+    if (len(saved_board) != len(current_board) or
+            any(actual.get(k) != clean_cell(expected[k]) for actual, expected in zip(saved_board, current_board)
+                for k in fields)):
+        raise RuntimeError('Current rankings readback failed; no receipts recorded')
     publish_receipts(wb, daily_picks, 'NHL')
 except Exception as error:
     runlog.fail(error)

@@ -53,7 +53,7 @@ def capture(book, candidates, schedule, roster, now, run_id):
             skipped['MATCHUP_UNKNOWN'] += 1
             continue
         game = games[0]
-        start, quote = instant(game.get('COMMENCE_TIME')), instant(p.get('PRICE_CAPTURED_AT'))
+        start, quote = instant(game.get('COMMENCE_TIME')), instant(p.get('QUOTE_TIME'))
         odds, line = number(p.get('PICK_ODDS')), number(p.get('line'))
         if not start or now > start-timedelta(minutes=30):
             skipped['PAST_CAPTURE_CUTOFF'] += 1

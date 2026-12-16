@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import mean, pstdev
 
 import requests
-from nhl_research import number, normalized_name, season_rows, toi_minutes, workload_context, capture_pick_price
+from nhl_research import number, normalized_name, season_rows, toi_minutes, workload_context, capture_pick_price, fresh_quote
 from nhl_role_verification import read_rows, write_rows, instant, EASTERN
 from nhl_sog_tracking import fetch_box, result_for
 
@@ -115,7 +115,7 @@ def snapshots(props, roster, logs, schedule, now, season, kind=2):
         if not pid.isdigit() or len(games) != 1:
             skipped['IDENTITY_OR_GAME'] += 1
             continue
-        game = games[0]; start = instant(game.get('COMMENCE_TIME')); quote = quote_time(prop.get('LAST_UPDATED'))
+        game = games[0]; start = instant(game.get('COMMENCE_TIME')); quote = instant(prop.get('QUOTE_TIME'))
         if not start or now > start-timedelta(minutes=30) or not quote or not timedelta(0) <= now-quote <= timedelta(hours=2):
             skipped['TIMING'] += 1
             continue
@@ -124,8 +124,9 @@ def snapshots(props, roster, logs, schedule, now, season, kind=2):
             skipped['MARKET'] += 1
             continue
         prices = {side: capture_pick_price(dict(player=player['player_name'], prop_type='SOG', line=line, lean=side),
-                                          [prop], quote.isoformat()) for side in ('OVER', 'UNDER')}
-        if any(price.get('PRICE_STATUS') != 'CAPTURED' for price in prices.values()):
+                                          [prop], now.isoformat()) for side in ('OVER', 'UNDER')}
+        if any(price.get('PRICE_STATUS') != 'CAPTURED' or not fresh_quote(price.get('QUOTE_TIME'), now)
+               for price in prices.values()):
             skipped['PRICE'] += 1
             continue
         history = {}

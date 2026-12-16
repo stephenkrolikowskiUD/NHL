@@ -14,7 +14,7 @@ class NHLWorkloadIntegration(unittest.TestCase):
                          game_date=f'2026-11-{d:02}', TOI='20:00', team_abbr='BOS',
                          LINE='1', PP_UNIT='1', SOG=1) for d in range(1, 14)]
         self.props = [dict(PLAYER_NAME='Example', METRIC='SOG', DK_LINE=2.5, OVER_ODDS=-110,
-                          UNDER_ODDS=-110, BOOK='fixture', LAST_UPDATED='2026-11-30')]
+                          UNDER_ODDS=-110, BOOK='fixture', QUOTE_TIME=self.now.isoformat())]
         self.starts = {'BOS':'2026-11-30T23:00:00Z'}
 
     def candidates(self):

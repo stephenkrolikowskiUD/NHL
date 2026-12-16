@@ -1,5 +1,5 @@
 """Pure season, usage and captured-price helpers shared by engine and grader."""
-from datetime import date
+from datetime import date, datetime, timedelta
 import math
 import re
 import unicodedata
@@ -55,6 +55,33 @@ def toi_minutes(value):
     return number(value)
 
 
+def skater_counts(blocks, hits):
+    values = [number(blocks), number(hits)]
+    if any(v is None or v < 0 or not v.is_integer() for v in values):
+        return None
+    return dict(BLK=int(values[0]), HITS=int(values[1]))
+
+
+def needs_box(row):
+    return skater_counts(row.get('BLK'), row.get('HITS')) is None
+
+
+def enrich_skater(row, lookup):
+    """Missing box data leaves affected fields blank and retryable, not a zero game."""
+    box = lookup.get((str(row['gameId']), str(row['player_id'])))
+    if not box or needs_box(box):
+        row.update(DK_FP=None, UD_FP=None)
+        return
+    row.update(BLK=box['BLK'], HITS=box['HITS'], FOW=box.get('FOW', row.get('FOW')))
+    row['DK_FP'] = round(row['G']*8.5 + row['A']*5 + row['SOG']*1.5 + row['BLK']*1.3, 1)
+    row['UD_FP'] = round(row['G']*6 + row['A']*4 + row['PPP']*0.5 + row['SOG'] + row['HITS']*0.5 + row['BLK'], 1)
+
+
+def observed_mean(rows, key):
+    vals = [v for row in rows if (v := number(row.get(key))) is not None]
+    return round(sum(vals)/len(vals), 3) if vals else None
+
+
 def season_summary(rows, season, stats, kind=2):
     current = sorted(season_rows(rows, season, kind), key=lambda r: str(r.get('game_date', '')), reverse=True)
     prior = season_rows(rows, f'{int(str(season)[:4])-1}{int(str(season)[:4])}', kind)
@@ -63,9 +90,7 @@ def season_summary(rows, season, stats, kind=2):
            'LIMITED_SAMPLE': len(current) < 5}
     for stat in stats:
         for prefix, sample in [('Seas_', current), ('Prior_', prior), ('L5_', current[:5]), ('L3_', current[:3])]:
-            vals = [number(r.get(stat)) for r in sample]
-            vals = [v for v in vals if v is not None]
-            out[prefix + stat] = round(sum(vals)/len(vals), 3) if vals else 0
+            out[prefix + stat] = observed_mean(sample, stat) if sample else 0
     for prefix, sample in [('L5_', current[:5]), ('Seas_', current)]:
         vals = [toi_minutes(r.get('TOI')) for r in sample]
         vals = [v for v in vals if v is not None]
@@ -76,6 +101,14 @@ def season_summary(rows, season, stats, kind=2):
 def normalized_name(value):
     text = unicodedata.normalize('NFKD', str(value or '')).lower()
     return re.sub(r'[^a-z0-9]', '', text)
+
+
+def fresh_quote(value, now):
+    try:
+        updated = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        return updated.tzinfo is not None and timedelta(0) <= now - updated <= timedelta(hours=2)
+    except (TypeError, ValueError):
+        return False
 
 
 def capture_pick_price(pick, props, captured_at):
@@ -92,11 +125,14 @@ def capture_pick_price(pick, props, captured_at):
         if str(prop.get('METRIC', '')).upper().strip() != metric or number(prop.get('DK_LINE')) != target_line:
             continue
         book, odds = prop.get(f'BEST_{lean}_BOOK'), number(prop.get(f'BEST_{lean}_ODDS'))
+        updated = prop.get(f'BEST_{lean}_QUOTE_TIME')
         if not book or odds is None or abs(odds) < 100:
             book = prop.get('REFERENCE_BOOK') or prop.get('BOOK')
             odds = number(prop.get(f'{lean}_ODDS'))
+            updated = prop.get('QUOTE_TIME')
         if book and odds is not None and abs(odds) >= 100:
             return {'PICK_BOOK': book, 'PICK_ODDS': odds, 'PICK_LINE': target_line,
+                    'QUOTE_TIME': updated, 'REFERENCE_QUOTE_TIME': prop.get('QUOTE_TIME'),
                     'PRICE_CAPTURED_AT': captured_at, 'PRICE_STATUS': 'CAPTURED'}
     return {'PRICE_STATUS': 'UNPRICED'}
 
@@ -141,7 +177,9 @@ def eligible_market_picks(picks, props, roster, starts, now):
                      'game': f"{team} vs {player.get('opp_abbr_tonight', '')}",
                      'prop_type': metric, 'lean': side}
         price = capture_pick_price(candidate, props, now.isoformat())
-        if price.get('PRICE_STATUS') != 'CAPTURED':
+        if (price.get('PRICE_STATUS') != 'CAPTURED'
+                or not fresh_quote(price['QUOTE_TIME'], now)
+                or not fresh_quote(price['REFERENCE_QUOTE_TIME'], now)):
             continue
         if pick.get('MODEL_POLICY') and any(pick.get(k) != price.get(k) for k in ('PICK_BOOK', 'PICK_ODDS', 'PICK_LINE')):
             continue  # Never attach an estimate to a different publication price.
@@ -207,8 +245,7 @@ def rank_market_candidates(props, roster, logs, starts, now, season, kind=2):
         over, under = number(prop.get('OVER_ODDS')), number(prop.get('UNDER_ODDS'))
         if line is None or over is None or under is None or min(abs(over), abs(under)) < 100:
             continue
-        # The engine supplies today's fetched quotes; reject older/undated rows.
-        if str(prop.get('LAST_UPDATED', ''))[:10] != now.date().isoformat():
+        if not fresh_quote(prop.get('QUOTE_TIME'), now):
             continue
         implied = lambda o: abs(o)/(abs(o)+100) if o < 0 else 100/(o+100)
         prior = implied(over)/(implied(over)+implied(under))

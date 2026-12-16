@@ -13,6 +13,7 @@ class NumericRankingTests(unittest.TestCase):
                         'player_type': 'skater'} for p in ['Alpha', 'Beta']]
         self.props = [{'PLAYER_NAME': p, 'METRIC': 'SOG', 'DK_LINE': 2.5,
                        'BOOK': 'draftkings', 'OVER_ODDS': -110, 'UNDER_ODDS': -110,
+                       'QUOTE_TIME': '2026-11-30T14:55:00Z',
                        'LAST_UPDATED': '2026-11-30 09:55 AM EST'} for p in ['Alpha', 'Beta']]
         self.logs = [{'player_name': p, 'game_date': f'2026-11-{d:02}',
                       'SEASON_ID': '20262027', 'GAME_TYPE': 2, 'SOG': value}
@@ -56,7 +57,7 @@ class NumericRankingTests(unittest.TestCase):
 
     def test_missing_paired_prices_stale_quotes_small_sample_and_locks(self):
         self.props[0]['UNDER_ODDS'] = None
-        self.props[1]['LAST_UPDATED'] = '2026-11-29'
+        self.props[1]['QUOTE_TIME'] = '2026-11-30T12:59:00Z'
         self.assertEqual(self.rank(), [])
         self.setUp()
         self.logs = self.logs[:4]
@@ -70,6 +71,35 @@ class NumericRankingTests(unittest.TestCase):
         self.props[0]['OVER_ODDS'] = -200
         kept = eligible_market_picks(rows, self.props, self.roster, self.starts, self.now)
         self.assertEqual([r['player'] for r in kept], ['Beta'])
+
+    def test_best_price_requires_its_own_book_time(self):
+        prop = self.props[0]
+        prop.update(BEST_OVER_BOOK='second', BEST_OVER_ODDS=130)
+        for stamp in ('', '2026-11-30T12:59:59Z', '2026-11-30T15:00:01Z', '2026-11-30T14:45:00'):
+            prop['BEST_OVER_QUOTE_TIME'] = stamp
+            self.assertFalse(any(r['player']=='Alpha' for r in self.rank()))
+        prop['BEST_OVER_QUOTE_TIME'] = '2026-11-30T14:59:00Z'
+        row = next(r for r in self.rank() if r['player']=='Alpha')
+        self.assertEqual(row['QUOTE_TIME'], prop['BEST_OVER_QUOTE_TIME'])
+        self.assertNotEqual(row['QUOTE_TIME'], row['PRICE_CAPTURED_AT'])
+
+    def test_multi_book_capture_keeps_reference_and_side_times(self):
+        import numpy as np
+        import pandas as pd
+        source = Path('NHLEngine5-4.py').read_text()
+        block = source[source.index('DK_PLAYER_PROPS_COLUMNS ='):source.index('def print_best_book_summary')]
+        env = dict(pd=pd, np=np, ACTIVE_PROP_BOOKMAKERS=['draftkings','fanduel'],
+                   REFERENCE_BOOKMAKER='draftkings')
+        exec(compile(block, '<book helpers>', 'exec'), env)
+        base = dict(PLAYER_NAME='Alpha', METRIC='SOG', LINE=2.5)
+        raw = [dict(base, BOOK='draftkings', OVER_ODDS=-115, UNDER_ODDS=-105, QUOTE_TIME='2026-11-30T14:56:00Z'),
+               dict(base, BOOK='fanduel', OVER_ODDS=110, UNDER_ODDS=-120, QUOTE_TIME='2026-11-30T14:59:00Z')]
+        frame = env['finalize_all_books_frame'](raw, 'collection time')
+        board, _ = env['compute_best_book_columns'](frame, 'collection time')
+        prop = board.iloc[0]
+        self.assertEqual(prop.QUOTE_TIME, raw[0]['QUOTE_TIME'])
+        self.assertEqual(prop.BEST_OVER_QUOTE_TIME, raw[1]['QUOTE_TIME'])
+        self.assertEqual(prop.BEST_UNDER_QUOTE_TIME, raw[0]['QUOTE_TIME'])
 
     def test_caps_are_maximums_after_ranking(self):
         rows = [{'rank': i+1, 'prop_type': m} for i, m in enumerate(['SOG']*5+['SV']*5+['PTS']*5+['G']*5)]
@@ -100,6 +130,10 @@ class NumericRankingTests(unittest.TestCase):
         self.assertEqual(len(research), 1)
         self.assertEqual(research[0]['lean'], 'UNDER')
         self.assertTrue(all(r['MODEL_POLICY'] == 'nhl-market-prior-research-v1' for r in env['daily_picks']))
+        env.update(today_run_number=2, daily_picks=[])
+        exec(compile(ast.parse(block), '<rerun>', 'exec'), env)
+        self.assertEqual(env['daily_picks'], [])
+        self.assertEqual([p['player'] for p in env['current_board']], ['Alpha'])
 
 
 if __name__ == '__main__':

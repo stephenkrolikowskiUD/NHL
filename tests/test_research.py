@@ -38,6 +38,19 @@ class PriceTests(unittest.TestCase):
         self.assertEqual(captured['PICK_ODDS'],130)
         self.assertEqual(captured['PICK_BOOK'],'book')
         self.assertEqual(capture_pick_price(pick,props[:1],'now'),{'PRICE_STATUS':'UNPRICED'})
+    def test_missing_box_is_retryable_and_zero_is_a_real_result(self):
+        from nhl_research import enrich_skater, needs_box, observed_mean, skater_counts
+        row = dict(player_id=5, gameId=42, G=0, A=0, PPP=0, SOG=1, HITS=None, BLK=None)
+        enrich_skater(row, {('42','6'):dict(HITS=0, BLK=0)})
+        self.assertTrue(needs_box(row))
+        self.assertIsNone(row['UD_FP'])
+        self.assertEqual(observed_mean([row, {'HITS':4}], 'HITS'),4)
+        self.assertIsNone(skater_counts(0,''))
+        enrich_skater(row, {('42','5'):skater_counts(0,0)})
+        self.assertFalse(needs_box(row))
+        self.assertEqual(row['UD_FP'],1)
+        self.assertEqual(observed_mean([row, {'HITS':4}], 'HITS'),2)
+
     def test_settlement(self):
         self.assertEqual(settled_units('YES',150,'book'),1.5)
         self.assertEqual(settled_units('YES',-200,'book'),.5)

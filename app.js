@@ -165,17 +165,23 @@ function aiAgreesWithBet(aiPick,betLikeObject){
     && normalizeLeanText(aiPick.lean)===normalizeLeanText(betLikeObject.lean);
 }
 function easternTodayISO(){return new Date().toLocaleDateString('en-CA',{timeZone:'America/New_York'})}
+function currentSnapshot(rows,status){
+  const date=easternTodayISO();
+  if(status.SLATE_DATE!==date)return null;
+  if(status.STATUS==='NO_GAMES')return [];
+  if(!rows||status.STATUS!=='READY'||!status.RUN_ID||status.PICK_COUNT==null||
+     String(status.PICK_COUNT).trim()===''||rows.length!==Number(status.PICK_COUNT))return null;
+  if(rows.some((p,i)=>p.RUN_ID!==status.RUN_ID||p.DATE!==date||Number(p.rank)!==i+1||
+      !p.player||!p.prop_type||!['OVER','UNDER'].includes(p.lean)))return null;
+  return rows.filter(p=>parseStartMs(p.COMMENCE_TIME)>Date.now()&&rrFreshQuote(p.QUOTE_TIME)&&rrFreshQuote(p.REFERENCE_QUOTE_TIME));
+}
 function getPickGuard(latestDate,picksCount){
   const tonightCount=st.mode==="goalie"?st.gTonight.length:st.tonight.length;
   if(!tonightCount)return null;
   const today=easternTodayISO();
-  if(!picksCount){
-    return st.props.length
-      ?{level:"warn",text:"Engine issue — AI picks are missing or incomplete for tonight's slate."}
-      :{level:"info",text:"No AI picks for tonight yet. Props may still be loading."};
-  }
+  if(st.boardUnavailable)return {level:'warn',text:'Current rankings unavailable or incomplete. Refresh after the next engine run.'};
+  if(!picksCount)return {level:'info',text:'No open selections with fresh prices on this slate.'};
   if(latestDate&&latestDate!==today)return{level:"warn",text:`Showing stale AI picks from ${latestDate}. Engine may be incomplete.`};
-  if(picksCount<3&&st.props.length>=10)return{level:"warn",text:`AI picks look incomplete for tonight (${picksCount} loaded).`};
   return null;
 }
 function renderPickGuard(guard){
@@ -302,7 +308,7 @@ function getBestBets(){
     if(metric==="BLK"||metric==="HITS")continue;
     const overO=parseInt(p.OVER_ODDS),underO=parseInt(p.UNDER_ODDS);if(isNaN(overO)&&isNaN(underO))continue;
     const logCol=propToLogCol(metric);const isG=isGoalieProp(metric);
-    if(!rrIsCurrent(rrRoster(name,isG))||String(p.LAST_UPDATED||"").slice(0,10)!==easternTodayISO())continue;
+    if(!rrIsCurrent(rrRoster(name,isG))||String(p.LAST_UPDATED||"").slice(0,10)!==easternTodayISO()||!rrFreshQuote(p.QUOTE_TIME))continue;
     const hr=getHitRate(name,logCol,line,isG,true);if(!hr||hr.total<3||!hr.nonPush)continue;
     const oIP=impliedProb(overO),uIP=impliedProb(underO);let oE=null,uE=null;
     if(oIP!==null)oE=hr.overRate-oIP;if(uIP!==null)uE=hr.underRate-uIP;
@@ -1038,11 +1044,12 @@ function loadAllData(){
     fetchSheet("Goalie_Home_Away").catch(()=>[]),
     fetchSheet("DK_Player_Props").catch(()=>[]),
     fetchSheet("Daily_Picks").catch(()=>[]),
+    fetchSheet("Picks_Current").catch(()=>null),
     fetchSheet("Pick_Performance").catch(()=>[]),
     fetchSheet("Pick_Performance_Snapshots").catch(()=>[]),
     fetchSheet("Slate_Status").catch(()=>[]),
     fetchSheet("Schedule").catch(()=>[])
-  ]).then(async ([tonight,logs,gTonight,gLogs,splits,gSplits,props,picks,pickPerformance,pickPerformanceSnaps,slateStatus,schedule])=>{
+  ]).then(async ([tonight,logs,gTonight,gLogs,splits,gSplits,props,picks,current,pickPerformance,pickPerformanceSnaps,slateStatus,schedule])=>{
     st.comparisonPerformance=normalizeKeys(cleanRows(await fetchSheet("Comparison_Performance").catch(()=>[])));
     if(!tonight||!logs)throw new Error("Required player sheets unavailable");
     resetDerived();
@@ -1058,7 +1065,10 @@ function loadAllData(){
     if(st.slateStatus.SLATE_DATE===easternTodayISO() && st.slateStatus.PROP_COUNT!==undefined && Number(st.slateStatus.PROP_COUNT)===0)st.props=[];
     st.pickPerformance=normalizeKeys(cleanRows(pickPerformance||[]));
     st.pickPerformanceSnaps=normalizeKeys(cleanRows(pickPerformanceSnaps||[]));
-    st.picks=normalizeKeys(cleanRows(picks||[])).map(p=>({
+    st.picksHistory=normalizeKeys(cleanRows(picks||[]));
+    const snapshot=currentSnapshot(current&&normalizeKeys(cleanRows(current)),st.slateStatus);
+    st.boardUnavailable=snapshot===null;
+    st.picks=(snapshot||[]).map(p=>({
       ...p,
       player: cleanName(p.player||p.PLAYER||p.Player||p.PLAYER_NAME),
       prop_type: normalizePropMetric(p.prop_type||p.PROP_TYPE||p.Prop_Type),
@@ -1075,7 +1085,7 @@ function loadAllData(){
 	    };
 	    const _schemaSources = {
 	      Tonights_Skaters: st.tonight,
-	      Daily_Picks: st.picks,
+	      Daily_Picks: st.picksHistory,
 	      DK_Player_Props: st.props,
 	    };
 	    const _schemaIssues = [];

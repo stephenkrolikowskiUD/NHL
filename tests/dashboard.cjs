@@ -41,8 +41,26 @@ run(`getStreaks=originalStreaks;st.streakFilter='all';st.picksView='shortlist'`)
 // A small named fixture exercises refresh success/failure without touching Sheets.
 run(`fixture={Tonights_Skaters:[{player_name:'Test Skater',team_abbr:'BOS',opp_abbr_tonight:'NYR'}],Skater_Game_Logs:[{player_name:'Test Skater',game_date:'2026-10-06',PTS:1}],Tonights_Goalies:[{player_name:'Test Goalie',team_abbr:'NYR',opp_abbr_tonight:'BOS'}],Goalie_Game_Logs:[{player_name:'Test Goalie',game_date:'2026-10-06',SV:20}],Slate_Status:[{SLATE_DATE:easternTodayISO(),GAME_COUNT:1,PROP_COUNT:0}]};fetchSheet=async name=>fixture[name]||[];st.mode='goalie';st.player='Test Goalie';st.metric='SV';st.line='22.5';st.activeTab='gamelog';st.oppFilter='BOS'`);
 async function refresh(){run('loadAllData()');await new Promise(resolve=>setImmediate(resolve));}
+run(`const statusRow={SLATE_DATE:easternTodayISO(),STATUS:'READY',RUN_ID:'latest',PICK_COUNT:1};
+const nowQuote=new Date().toISOString();
+const snapshotRow={DATE:easternTodayISO(),player:'Example',rank:1,prop_type:'SOG',lean:'OVER',
+  RUN_ID:'latest',COMMENCE_TIME:new Date(Date.now()+3600000).toISOString(),
+  QUOTE_TIME:nowQuote,REFERENCE_QUOTE_TIME:nowQuote};`);
+assert.equal(run('currentSnapshot([snapshotRow],statusRow).length'),1);
+assert.equal(run("currentSnapshot([{...snapshotRow,RUN_ID:'old'}],statusRow)"),null);
+assert.equal(run('currentSnapshot([],statusRow)'),null);
+assert.equal(run('currentSnapshot([],{...statusRow,PICK_COUNT:0}).length'),0);
+assert.equal(run("currentSnapshot([{...snapshotRow,QUOTE_TIME:'2000-01-01T00:00:00Z'}],statusRow).length"),0);
 (async()=>{
   await refresh();
+  run(`fixture.Slate_Status=[statusRow];fixture.Picks_Current=[snapshotRow];fixture.Daily_Picks=[{player:'Old'}]`);
+  await refresh();
+  assert.equal(run("st.picks[0].player"),'Example');
+  assert.equal(run("st.picksHistory[0].player"),'Old');
+  run("fixture.Picks_Current=[]");
+  await refresh();
+  assert.equal(run("st.picks.length"),0);
+  assert.equal(run("st.boardUnavailable"),true);
   assert.equal(run('st.player'),'Test Goalie');assert.equal(run('st.mode'),'goalie');assert.equal(run('st.line'),'22.5');assert.equal(run('st.activeTab'),'gamelog');assert.equal(run('st.oppFilter'),'BOS');
   run(`fetchSheet=async()=>{throw Error('offline')}`);await refresh();
   assert.equal(run('st.gTonight.length'),1);assert.match(run('st.refreshError'),/Refresh failed/);assert.equal(run('st.refreshing'),false);
@@ -51,7 +69,7 @@ async function refresh(){run('loadAllData()');await new Promise(resolve=>setImme
   run(`st.tonight=[{player_name:"Test Player",team_abbr:"BOS",opp_abbr_tonight:"NYR",SLATE_DATE:easternTodayISO(),COMMENCE_TIME:new Date(Date.now()+3600000).toISOString()}];st.gTonight=[];
     st.gameLogs=[1,2,3].map((n)=>({player_name:"Test Player",player_id:1,game_date:easternTodayISO(),SEASON_ID:rrSeason(),GAME_TYPE:2,PTS:n,TOI:'20:30'}));
     st.gameLogs.push({player_name:"Test Player",game_date:'2026-03-01',GAME_TYPE:2,SEASON_ID:'20252026',PTS:100});
-    st.props=[{PLAYER_NAME:"Test Player",METRIC:"PTS",DK_LINE:2,OVER_ODDS:150,UNDER_ODDS:-200,REFERENCE_BOOK:'book',LAST_UPDATED:easternTodayISO()+' 12:00'}];
+    st.props=[{PLAYER_NAME:"Test Player",METRIC:"PTS",DK_LINE:2,OVER_ODDS:150,UNDER_ODDS:-200,REFERENCE_BOOK:'book',QUOTE_TIME:new Date().toISOString(),LAST_UPDATED:easternTodayISO()+' 12:00'}];
     st.dataVersion++;resetDerived();st.picksView='shortlist';switchTab('picks')`);
   assert.match(app.innerHTML,/TONIGHT'S RESEARCH BOARD/);
   assert.doesNotMatch(app.innerHTML,/Same-Stat Parlays/);

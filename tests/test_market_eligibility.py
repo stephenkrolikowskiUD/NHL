@@ -9,7 +9,8 @@ class MarketEligibilityTests(unittest.TestCase):
         self.roster = [{'player_name': 'Example', 'team_abbr': 'BOS',
                         'opp_abbr_tonight': 'NYR', 'player_type': 'skater'}]
         self.props = [{'PLAYER_NAME': 'Example', 'METRIC': 'SOG', 'DK_LINE': 2.5,
-                       'BOOK': 'draftkings', 'OVER_ODDS': -110, 'UNDER_ODDS': -110}]
+                       'BOOK': 'draftkings', 'OVER_ODDS': -110, 'UNDER_ODDS': -110,
+                       'QUOTE_TIME': self.now.isoformat()}]
         self.pick = {'player': 'Example', 'prop_type': 'SOG', 'line': 2.5,
                      'lean': 'OVER', 'confidence': 'SMASH', 'team': 'FAKE'}
         self.starts = {'BOS': '2026-11-30T23:00:00Z'}
