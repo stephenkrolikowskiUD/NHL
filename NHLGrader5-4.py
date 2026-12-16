@@ -644,13 +644,14 @@ except (OSError, ValueError) as exc:
     print(f"   ⚠️ Reviewed DNP evidence unavailable: {exc}")
     dnp_evidence = []
 
-def official_stats(pick):
+def official_stats(pick, *, study_get=None):
+    get = study_get or requests.get
     date = str(pick.get('GAME_DATE') or pick.get('DATE') or '').strip()
     if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date):
         return None
     if date not in score_cache:
         try:
-            response = requests.get(f"{NHL_API}/score/{date}", timeout=15)
+            response = get(f"{NHL_API}/score/{date}", timeout=15)
             response.raise_for_status()
             data = response.json()
             score_cache[date] = data.get('games', []) if isinstance(data, dict) else []
@@ -661,28 +662,36 @@ def official_stats(pick):
     if game is None:
         return None
     gid = str(game['id'])
+    ids = identity_ids
+    if study_get is not None:
+        if gid != str(pick['GAME_ID']):
+            return None
+        from grading_evidence import name_key
+        ids = {name_key(pick['player']): {str(pick['PLAYER_ID'])}}
     if gid not in box_cache:
         try:
-            response = requests.get(f"{NHL_API}/gamecenter/{gid}/boxscore", timeout=15)
+            response = get(f"{NHL_API}/gamecenter/{gid}/boxscore", timeout=15)
             response.raise_for_status()
             box_cache[gid] = response.json()
         except Exception as exc:
             print(f"   ⚠️ Box score unavailable for {gid}: {exc}")
             box_cache[gid] = None
     box = box_cache[gid]
-    if confirmed_dnp(pick, game, box, identity_ids, dnp_evidence):
+    if study_get is not None and (not isinstance(box, dict) or resolve_game(pick, [box]) is None):
+        return None
+    if confirmed_dnp(pick, game, box, ids, dnp_evidence):
         return {'_confirmed_dnp': True}
-    stats = player_stats(pick, game, box, identity_ids)
+    stats = player_stats(pick, game, box, ids)
     if stats is not None and str(pick.get('prop_type') or '').strip().upper() == 'PPP' and stats.get('PPP') is None:
         if gid not in landing_cache:
             try:
-                response = requests.get(f"{NHL_API}/gamecenter/{gid}/landing", timeout=15)
+                response = get(f"{NHL_API}/gamecenter/{gid}/landing", timeout=15)
                 response.raise_for_status()
                 landing_cache[gid] = response.json()
             except Exception as exc:
                 print(f"   ⚠️ Scoring summary unavailable for {gid}: {exc}")
                 landing_cache[gid] = None
-        stats['PPP'] = power_play_points(pick, game, box, identity_ids, landing_cache[gid])
+        stats['PPP'] = power_play_points(pick, game, box, ids, landing_cache[gid])
     return stats
 
 # --- 5. GRADE EACH PICK ---
@@ -903,5 +912,11 @@ if 'HIT' in df_all.columns:
     print_clv_summary(df_all)
     print_winning_combo_tracker(df_all, dates_to_grade)
     run_pick_performance_section(df_all, 'NHL')
+
+try:
+    from nhl_quality_study import grade as grade_quality
+    grade_quality(sh, datetime.now(pytz.utc), official_stats, grade_pick)
+except Exception as error:
+    print('::warning::NHL quality report failed: ' + type(error).__name__)
 
 print("\n🏒 Done! Run this every morning after games.")

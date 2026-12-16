@@ -1872,6 +1872,12 @@ except Exception as error:
     raise
 # Isolated after publication: free reports cannot enter today's recommendation path.
 try:
+    from nhl_quality_study import capture as capture_quality
+    capture_quality(wb, candidates, current_board, schedule_rows, roster,
+                    datetime.now(EASTERN), runlog.run_id)
+except Exception as error:
+    print('::warning::NHL quality capture failed: ' + type(error).__name__)
+try:
     from nhl_free_roles import run_observer
     run_observer(TODAY, datetime.now(EASTERN), schedule_rows,
                  all_skaters + all_goalies, wb, runlog.run_id, archive)

@@ -349,6 +349,37 @@ Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.
 and `node --test tests/*.cjs`. Workload, adapter, ranking and UI tests cover
 changed/unknown/stable roles, stale proof, missing samples, teammates and no-flip behavior.
 
+### Did the quality checks help?
+
+Run the engine before the games, then the grader after final scores. This
+study starts with the first successful capture after deployment. No historical
+replay is counted. It never writes to the picks, publication or ranking tabs.
+
+- `Quality_Captures`: pregame observations recorded after board readback.
+  PUBLISHED is the actual board. PRIOR_RULES replays the previous workload
+  filter (stable lowers only), with the same prices and limits of three per
+  market and ten total. Both use today's identity-safe candidate pool.
+  HELD contains all research-only candidates, including previously blocked
+  lowers. A ranking cutoff by itself is not a quality rejection.
+- `Quality_Results`: final stat, outcome and one-unit net return at each
+  group's first line and price per game/player/market/side. Reruns do not
+  add stakes. A held player can later qualify, and each group keeps its own
+  first observation. IMPACT shows membership across runs: BOTH_BOARDS,
+  REMOVED (prior only), ADDED (published only), or OFF_BOTH. Don't add
+  groups together. Unverified results remain pending.
+- `Quality_Summary`: start with COMPLETE_SLATES. Only past Eastern slates
+  with at least one board selection and no pending results on either board
+  count. NET_DELTA_UNITS and ROI_DELTA_PP are published minus prior rules;
+  positive means the change did better, not necessarily that it earned a
+  profit. Net includes the effect of fewer selections. ROI is net divided
+  by settled stakes, blank with no stakes. Pushes return the stake; DNPs
+  don't count. Hit rate uses wins and losses only. ALL and breakdowns by
+  impact, slate, market/side and hold reason also show incomplete data.
+
+The groups overlap and same-game results are correlated. Check sample sizes,
+pending counts and CHECKED_AT before drawing conclusions. Capture or grading
+failures emit workflow warnings without affecting normal publication.
+
 ## Free NHL Role Observations (December 1)
 
 `nhl_free_roles.py` reads NHL.com's official

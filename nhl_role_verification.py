@@ -22,6 +22,7 @@ DETAIL = 'Free_Role_Verification'
 DAILY = 'Free_Role_Verification_Daily'
 STATUS = 'Free_Role_Verification_Status'
 ALLOWED = {HISTORY, COVERAGE, DETAIL, DAILY, STATUS, 'Free_Role_Capture_Status', 'Free_Role_Flag_Review',
+           'Quality_Results', 'Quality_Summary',
            'SOG_Ice_Captures', 'SOG_Ice_Results', 'SOG_Ice_Summary', 'SOG_Ice_Status', 'SOG_Ice_Capture_Status',
            'SOG_Ice_V2_Captures', 'SOG_Ice_V2_Results', 'SOG_Ice_V2_Summary', 'SOG_Ice_V2_Status', 'SOG_Ice_V2_Capture_Status',
            'SOG_Ice_V2_Final_Boxes',
